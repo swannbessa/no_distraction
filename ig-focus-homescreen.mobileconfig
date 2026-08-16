@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>PayloadContent</key>
+  <array>
+    <dict>
+      <key>PayloadType</key>            <string>com.apple.webClip.managed</string>
+      <key>PayloadIdentifier</key>      <string>igfocus.webclip.payload</string>
+      <key>PayloadUUID</key>            <string>20768110-7DA2-5B9C-9729-D25F5CA7623D</string>
+      <key>PayloadVersion</key>         <integer>1</integer>
+      <key>PayloadDisplayName</key>     <string>IG Focus</string>
+      <key>URL</key>                    <string>https://www.instagram.com/direct/inbox/</string>
+      <key>Label</key>                  <string>IG Focus</string>
+      <key>IsRemovable</key>            <true/>
+      <!-- THE IMPORTANT ONE. false => opens in Safari (extensions run).
+           true => standalone web app (extensions do NOT run). -->
+      <key>FullScreen</key>             <false/>
+      <key>Precomposed</key>            <true/>
+    </dict>
+  </array>
+  <key>PayloadType</key>          <string>Configuration</string>
+  <key>PayloadIdentifier</key>    <string>igfocus.webclip.profile</string>
+  <key>PayloadUUID</key>          <string>B9FB12B8-D1E8-500B-B45F-57E99B683E1C</string>
+  <key>PayloadVersion</key>       <integer>1</integer>
+  <key>PayloadDisplayName</key>   <string>IG Focus home screen icon</string>
+  <key>PayloadDescription</key>   <string>Adds an Instagram icon that opens in Safari, so the IG Focus userscript runs.</string>
+  <key>PayloadOrganization</key>  <string>personal</string>
+  <key>PayloadRemovalDisallowed</key> <false/>
+</dict>
+</plist>
