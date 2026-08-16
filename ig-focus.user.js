@@ -1,0 +1,598 @@
+// ==UserScript==
+// @name         IG Focus
+// @namespace    swann.igfocus
+// @version      1.0.0
+// @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
+// @author       swann
+// @match        https://*.instagram.com/*
+// @match        https://instagram.com/*
+// @run-at       document-start
+// @inject-into  page
+// @grant        none
+// ==/UserScript==
+
+/*
+ * IG Focus — personal use only.
+ *
+ * DESIGN: default-deny URL router.
+ * Instagram's CSS class names are hashed and rotate constantly, and its aria-labels are
+ * localized. Both are terrible things to build on. URL grammar, by contrast, is stable:
+ * /direct/  /p/<code>/  /reel/<code>/  /reels/  /explore/  /stories/<user>/
+ * So routing is the PRIMARY mechanism and cosmetic hiding is only a secondary polish layer.
+ * Anything not explicitly allowed redirects to the fallback route.
+ *
+ * WHY @inject-into page + @grant none:
+ * Running in the page's own JS context lets us patch history.pushState directly, so an SPA
+ * route change is blocked SYNCHRONOUSLY, before Instagram renders it. A content-script
+ * context (the only place Userscripts exposes GM_* APIs) cannot do this — it would leave a
+ * ~200ms window where a reel is already playing. We give up GM.setValue/GM.addStyle for
+ * that; localStorage and a manual <style> element cover both jobs.
+ * Side benefit: this exact file also runs in Violentmonkey/Tampermonkey on desktop.
+ */
+
+(function () {
+  'use strict';
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // Settings
+  // ─────────────────────────────────────────────────────────────────────────
+
+  const LS_KEY = 'igfocus:settings';
+  const SS_GRANT = 'igfocus:grant';
+
+  const DEFAULTS = {
+    fallback: '/direct/inbox/',
+    hideNotifications: true,   // notifications are a distraction vector
+    hideMoreMenu: false,       // keep it — settings/logout live behind it
+    allowExploreSearch: true,  // the search results page lives under /explore/search/
+    rewriteReelToPost: false,  // UNVERIFIED: /p/<code>/ may render a reel without the infinite feed. Test before enabling.
+    bypassUntil: 0,            // epoch ms; temporary "panic" disable
+  };
+
+  function loadSettings() {
+    try {
+      const raw = localStorage.getItem(LS_KEY);
+      if (!raw) return { ...DEFAULTS };
+      return { ...DEFAULTS, ...JSON.parse(raw) };
+    } catch (_) {
+      return { ...DEFAULTS };
+    }
+  }
+
+  function saveSettings(s) {
+    try { localStorage.setItem(LS_KEY, JSON.stringify(s)); } catch (_) {}
+  }
+
+  let settings = loadSettings();
+
+  function bypassActive() {
+    return settings.bypassUntil && Date.now() < settings.bypassUntil;
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // URL classification
+  // ─────────────────────────────────────────────────────────────────────────
+
+  /*
+   * CRITICAL: a naive profile pattern like /^\/[A-Za-z0-9._]+\/?$/ also matches "/reels/"
+   * and "/explore/" — they are single-segment paths too. Reserved words MUST be checked
+   * before falling through to the profile rule, or the blocklist silently does nothing.
+   */
+  const RESERVED = new Set([
+    'p', 'reel', 'reels', 'explore', 'direct', 'stories', 'accounts', 'about', 'developer',
+    'legal', 'privacy', 'terms', 'api', 'graphql', 'ajax', 'challenge', 'oauth', 'session',
+    'emails', 'push', 'web', 'your_activity', 'archive', 'create', 'settings', 'saved',
+    'tv', 'igtv', 's', 'sharer', 'help', 'press', 'blog', 'business', 'creators', 'security',
+    'directory', 'topics', 'locations', 'nametag', 'lite', 'download', 'qr', 'invites',
+    'hashtag', 'explore_locations', 'igtv_series', 'reels_audio', 'ads', 'imgur',
+  ]);
+
+  const USERNAME_RE = /^[A-Za-z0-9._]{1,30}$/;
+  const SHORTCODE_RE = /^[A-Za-z0-9_-]{5,32}$/;
+
+  function segments(pathname) {
+    return pathname.split('/').filter(Boolean);
+  }
+
+  /**
+   * Classify a pathname.
+   * @returns {{verdict:'allow'|'deny'|'reel'|'story', code?:string, user?:string, why:string}}
+   */
+  function classify(pathname) {
+    const seg = segments(pathname);
+
+    // Home feed.
+    if (seg.length === 0) return { verdict: 'deny', why: 'home feed' };
+
+    const head = seg[0];
+
+    // Messages — always allowed. This is the whole point of the tool.
+    if (head === 'direct') return { verdict: 'allow', why: 'direct messages' };
+
+    // Login/logout/2FA must keep working or you can get locked out.
+    if (head === 'accounts') return { verdict: 'allow', why: 'account settings' };
+
+    // Search results live UNDER /explore/, so this must be tested before /explore/ is denied.
+    if (head === 'explore') {
+      if (seg[1] === 'search' && settings.allowExploreSearch) {
+        return { verdict: 'allow', why: 'search results' };
+      }
+      return { verdict: 'deny', why: 'explore grid' };
+    }
+
+    // The reels feed tab. Note: plural. Distinct from /reel/<code>/ below.
+    if (head === 'reels') return { verdict: 'deny', why: 'reels tab' };
+
+    // A single reel. Gated: allowed only when arriving from a DM.
+    if (head === 'reel') {
+      const code = seg[1];
+      if (code && SHORTCODE_RE.test(code)) return { verdict: 'reel', code, why: 'single reel' };
+      return { verdict: 'deny', why: 'malformed reel url' };
+    }
+
+    // A single post — photos, carousels, and regular video posts. Always allowed.
+    if (head === 'p') return { verdict: 'allow', why: 'single post' };
+
+    // Stories. Gated: allowed only when opened from that same user's profile.
+    if (head === 'stories') {
+      const user = seg[1];
+      if (user && USERNAME_RE.test(user)) return { verdict: 'story', user: user.toLowerCase(), why: 'story' };
+      return { verdict: 'deny', why: 'story tray / malformed story url' };
+    }
+
+    // Profiles and their sub-tabs.
+    if (!RESERVED.has(head.toLowerCase()) && USERNAME_RE.test(head)) {
+      const tab = seg[1];
+      if (!tab) return { verdict: 'allow', why: 'profile' };
+      if (tab === 'reels') return { verdict: 'deny', why: 'profile reels tab' };
+      if (tab === 'tagged' || tab === 'saved' || tab === 'feed') {
+        return { verdict: 'allow', why: 'profile tab' };
+      }
+      return { verdict: 'deny', why: 'unknown profile subpath' };
+    }
+
+    return { verdict: 'deny', why: 'not on allowlist' };
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // Gating state — survives reloads via sessionStorage
+  // ─────────────────────────────────────────────────────────────────────────
+
+  let grant = { reelCode: null, storyUser: null, lastPath: null };
+
+  try {
+    const raw = sessionStorage.getItem(SS_GRANT);
+    if (raw) grant = { ...grant, ...JSON.parse(raw) };
+  } catch (_) {}
+
+  function persistGrant() {
+    try { sessionStorage.setItem(SS_GRANT, JSON.stringify(grant)); } catch (_) {}
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // Router
+  // ─────────────────────────────────────────────────────────────────────────
+
+  let lastHandled = null;
+
+  function normalize(pathname) {
+    if (!pathname.endsWith('/')) pathname += '/';
+    return pathname;
+  }
+
+  function redirect(to, why) {
+    const target = normalize(to);
+    // Loop guard: never redirect to where we already are.
+    if (normalize(location.pathname) === target) return;
+    console.info('[IG Focus] blocked (' + why + ') → ' + target);
+    // replace(), not assign(): keeps the blocked URL out of history so Back doesn't bounce.
+    location.replace(target);
+  }
+
+  function safeFallback() {
+    // A user-edited fallback that is itself denied would loop forever.
+    const f = normalize(settings.fallback || DEFAULTS.fallback);
+    const c = classify(f);
+    return c.verdict === 'allow' ? f : DEFAULTS.fallback;
+  }
+
+  function enforce() {
+    if (bypassActive()) return;
+
+    const path = normalize(location.pathname);
+    const c = classify(path);
+    const prev = grant.lastPath;
+
+    if (c.verdict === 'allow') {
+      grant.lastPath = path;
+      persistGrant();
+      markRoute(path, c);
+      return;
+    }
+
+    if (c.verdict === 'reel') {
+      // Allowed only if we came from a DM, or if this is the reel we already granted
+      // (so reloading / rotating the phone doesn't kick you out mid-video).
+      const fromDM = prev && prev.startsWith('/direct/');
+      if (fromDM || grant.reelCode === c.code) {
+        if (settings.rewriteReelToPost) {
+          // UNVERIFIED — /p/<code>/ may show the reel as a plain permalink with no infinite
+          // feed attached, which would make the scroll lock unnecessary. Off by default.
+          redirect('/p/' + c.code + '/', 'reel→post rewrite');
+          return;
+        }
+        grant.reelCode = c.code;
+        grant.lastPath = path;
+        persistGrant();
+        markRoute(path, c);
+        lockReelScroll();
+        return;
+      }
+      redirect(safeFallback(), 'reel not opened from a DM');
+      return;
+    }
+
+    if (c.verdict === 'story') {
+      // Allowed only if the previous route was that same user's profile. This also blocks
+      // auto-advance, which navigates to /stories/<someone-else>/ without user intent.
+      const fromTheirProfile = prev && normalize(prev) === '/' + c.user + '/';
+      if (fromTheirProfile || grant.storyUser === c.user) {
+        grant.storyUser = c.user;
+        grant.lastPath = path;
+        persistGrant();
+        markRoute(path, c);
+        return;
+      }
+      redirect(safeFallback(), 'story not opened from that profile');
+      return;
+    }
+
+    // Leaving a granted surface clears the grant.
+    grant.reelCode = null;
+    grant.storyUser = null;
+    persistGrant();
+    redirect(safeFallback(), c.why);
+  }
+
+  function onRouteChange() {
+    const key = location.pathname + location.search;
+    if (key === lastHandled) return; // de-dupe: several signals fire for one navigation
+    lastHandled = key;
+    enforce();
+    scheduleCosmetics();
+  }
+
+  // Tag <html> with the current route type so CSS can scope itself without JS re-querying.
+  function markRoute(path, c) {
+    const seg = segments(path);
+    let kind = 'other';
+    if (c.verdict === 'reel') kind = 'reel';
+    else if (c.verdict === 'story') kind = 'story';
+    else if (seg[0] === 'direct') kind = 'direct';
+    else if (seg[0] === 'p') kind = 'post';
+    else if (seg[0] === 'explore') kind = 'search';
+    else if (seg.length >= 1 && !RESERVED.has(seg[0].toLowerCase())) kind = 'profile';
+    try { document.documentElement.setAttribute('data-igfocus', kind); } catch (_) {}
+  }
+
+  // ── Navigation interception ──
+  // (a) Patch history in the page context. This is the front line: it fires synchronously,
+  //     before Instagram's router renders the new view.
+  try {
+    const wrap = (fn) => function () {
+      const r = fn.apply(this, arguments);
+      queueMicrotask(onRouteChange);
+      return r;
+    };
+    history.pushState = wrap(history.pushState);
+    history.replaceState = wrap(history.replaceState);
+  } catch (e) {
+    console.warn('[IG Focus] history patch failed, falling back to polling', e);
+  }
+
+  // (b) Back/forward and hash changes.
+  window.addEventListener('popstate', onRouteChange);
+  window.addEventListener('hashchange', onRouteChange);
+
+  // (c) Backstop poll. Cheap, and immune to any of the above failing.
+  setInterval(onRouteChange, 250);
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // Scroll lock for a granted reel
+  // ─────────────────────────────────────────────────────────────────────────
+
+  let scrollLocked = false;
+
+  function lockReelScroll() {
+    if (scrollLocked) return;
+    scrollLocked = true;
+
+    const block = (e) => { e.preventDefault(); e.stopPropagation(); };
+
+    // touchmove MUST be {passive:false} — a passive listener cannot preventDefault, and on
+    // iOS touch is the only gesture that matters. This is the whole feature on a phone.
+    window.addEventListener('touchmove', block, { passive: false, capture: true });
+    window.addEventListener('wheel', block, { passive: false, capture: true });
+    window.addEventListener('keydown', (e) => {
+      if (['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', ' ', 'Spacebar'].includes(e.key)) block(e);
+    }, { capture: true });
+
+    console.info('[IG Focus] reel scroll locked');
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // Cosmetics
+  // ─────────────────────────────────────────────────────────────────────────
+
+  /*
+   * Everything here is anchored on href or role — never on hashed class names.
+   * Items with no href (Search, Notifications, Create are buttons that open overlays) can
+   * only be matched by aria-label, which is localized; those rules list EN and FR and are
+   * strictly best-effort. The router does the real work regardless.
+   */
+  const CSS = `
+/* Reels entry in the nav — the thing that must be TOTALLY hidden. Both the desktop
+   sidebar and the mobile bottom tab bar use a[href="/reels/"]. */
+a[href="/reels/"] { display: none !important; }
+li:has(> a[href="/reels/"]),
+li:has(> div > a[href="/reels/"]),
+div[role="tablist"] > div:has(> a[href="/reels/"]) { display: none !important; }
+
+/* Home and Explore entries. */
+nav a[href="/"], div[role="tablist"] a[href="/"] { display: none !important; }
+a[href="/explore/"] { display: none !important; }
+li:has(> a[href="/explore/"]), li:has(> div > a[href="/explore/"]) { display: none !important; }
+
+/* Reel tiles inside a profile grid. Scoped to profile pages via the data attribute so this
+   never touches a reel a friend sent you inside a DM thread. Post tiles (/p/) are untouched,
+   which is what keeps photo, carousel AND regular video posts visible. */
+html[data-igfocus="profile"] main a[href*="/reel/"] { display: none !important; }
+
+/* Reels tab on a profile's tab bar. */
+a[href$="/reels/"]:not([href="/reels/"]) { display: none !important; }
+
+/* Next/previous controls on a reel, so a granted reel is a dead end. */
+html[data-igfocus="reel"] button[aria-label="Next"],
+html[data-igfocus="reel"] button[aria-label="Suivant"],
+html[data-igfocus="reel"] button[aria-label="Go back"],
+html[data-igfocus="reel"] button[aria-label="Précédent"] { display: none !important; }
+
+/* Mobile web nags to install the native app. */
+div[role="dialog"]:has(a[href*="apps.apple.com"]) { display: none !important; }
+`;
+
+  const CSS_NOTIFICATIONS = `
+svg[aria-label="Notifications"], svg[aria-label="Notifications "] { display: none !important; }
+a[href="/notifications/"] { display: none !important; }
+`;
+
+  const CSS_MORE = `
+svg[aria-label="Settings"], svg[aria-label="Paramètres"],
+svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
+`;
+
+  let styleEl = null;
+
+  function applyStyles() {
+    let css = CSS;
+    if (settings.hideNotifications) css += CSS_NOTIFICATIONS;
+    if (settings.hideMoreMenu) css += CSS_MORE;
+    if (bypassActive()) css = '';
+
+    if (!styleEl) {
+      styleEl = document.createElement('style');
+      styleEl.id = 'igfocus-style';
+      // At document-start <head> may not exist yet.
+      (document.head || document.documentElement).appendChild(styleEl);
+    }
+    styleEl.textContent = css;
+  }
+
+  applyStyles();
+
+  /*
+   * :has() is the ancestor-hiding mechanism above, but if it is unsupported (or Instagram
+   * changes nesting so the selectors miss) the Reels icon would survive as a bare anchor.
+   * This walks up from the anchor and hides its nav-item wrapper.
+   *
+   * SAFETY: it stops as soon as the candidate ancestor contains a second link. Without that
+   * check a depth change in Instagram's markup could hide the entire nav — including
+   * Messages — which would be far worse than leaving a Reels icon visible.
+   */
+  function hideNavItemFor(anchor) {
+    let el = anchor;
+    for (let i = 0; i < 4; i++) {
+      const parent = el.parentElement;
+      if (!parent) break;
+      if (parent === document.body) break;
+      const tag = parent.tagName;
+      if (tag === 'NAV' || parent.getAttribute('role') === 'navigation') break;
+      if (parent.querySelectorAll('a[href]').length > 1) break; // would swallow a sibling item
+      el = parent;
+    }
+    el.style.setProperty('display', 'none', 'important');
+  }
+
+  function sweep() {
+    if (bypassActive()) return;
+
+    // Reels nav entry, belt and braces alongside the CSS.
+    document.querySelectorAll('a[href="/reels/"]').forEach((a) => {
+      a.setAttribute('tabindex', '-1');
+      a.setAttribute('aria-hidden', 'true');
+      hideNavItemFor(a);
+    });
+
+    // Any surviving reel link becomes inert unless we are inside a DM thread (where a
+    // friend's shared reel must stay clickable).
+    const inDM = location.pathname.startsWith('/direct/');
+    if (!inDM) {
+      document.querySelectorAll('a[href*="/reel/"]').forEach((a) => {
+        if (a.dataset.igfBound) return;
+        a.dataset.igfBound = '1';
+        a.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+        }, true);
+      });
+    }
+  }
+
+  // Debounced so infinite scroll on a profile grid doesn't thrash the CPU — this runs on a
+  // phone and battery matters.
+  let sweepQueued = false;
+  function scheduleCosmetics() {
+    if (sweepQueued) return;
+    sweepQueued = true;
+    requestAnimationFrame(() => {
+      sweepQueued = false;
+      try { sweep(); } catch (e) { console.warn('[IG Focus] sweep error', e); }
+    });
+  }
+
+  function startObserver() {
+    const obs = new MutationObserver(scheduleCosmetics);
+    obs.observe(document.documentElement, { childList: true, subtree: true });
+    scheduleCosmetics();
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // In-page settings panel
+  //
+  // Userscripts has no options page, and iOS has no chrome://extensions equivalent, so
+  // settings have to live inside the page. Shadow DOM keeps Instagram's stylesheet (and
+  // our own aggressive CSS) from touching it.
+  // ─────────────────────────────────────────────────────────────────────────
+
+  function buildPanel() {
+    if (document.getElementById('igfocus-root')) return;
+
+    const host = document.createElement('div');
+    host.id = 'igfocus-root';
+    host.style.cssText = 'position:fixed;z-index:2147483647;bottom:0;right:0;';
+    document.body.appendChild(host);
+
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = `
+      <style>
+        :host { all: initial; }
+        .fab {
+          position: fixed; bottom: 78px; right: 14px;
+          width: 44px; height: 44px; border-radius: 22px;
+          background: #111; color: #fff; border: 1px solid #333;
+          font: 600 15px/44px -apple-system, system-ui, sans-serif;
+          text-align: center; cursor: pointer; opacity: .5;
+        }
+        .fab:active { opacity: 1; }
+        .sheet {
+          position: fixed; inset: auto 0 0 0;
+          background: #0b0b0b; color: #f2f2f2;
+          font: 15px/1.4 -apple-system, system-ui, sans-serif;
+          border-top: 1px solid #2a2a2a;
+          border-radius: 14px 14px 0 0;
+          padding: 14px 16px calc(22px + env(safe-area-inset-bottom));
+          display: none; max-height: 80vh; overflow: auto;
+        }
+        .sheet.open { display: block; }
+        h2 { margin: 4px 0 12px; font-size: 17px; }
+        label {
+          display: flex; align-items: center; justify-content: space-between;
+          min-height: 44px; gap: 12px; border-bottom: 1px solid #1c1c1c;
+        }
+        label:last-of-type { border-bottom: 0; }
+        input[type=checkbox] { width: 22px; height: 22px; }
+        input[type=text] {
+          background: #1a1a1a; color: #f2f2f2; border: 1px solid #333;
+          border-radius: 8px; padding: 8px; width: 160px; font-size: 15px;
+        }
+        .row { display:flex; gap:10px; margin-top:14px; }
+        button.act {
+          flex: 1; min-height: 44px; border-radius: 10px; border: 1px solid #333;
+          background: #1a1a1a; color: #f2f2f2; font-size: 15px;
+        }
+        .note { color:#888; font-size:12px; margin-top:10px; }
+      </style>
+      <div class="fab" part="fab">IF</div>
+      <div class="sheet">
+        <h2>IG Focus</h2>
+        <label>Hide notifications <input type="checkbox" data-k="hideNotifications"></label>
+        <label>Hide More menu <input type="checkbox" data-k="hideMoreMenu"></label>
+        <label>Allow search <input type="checkbox" data-k="allowExploreSearch"></label>
+        <label>Reels open as posts <input type="checkbox" data-k="rewriteReelToPost"></label>
+        <label>Landing route <input type="text" data-k="fallback"></label>
+        <div class="row">
+          <button class="act" data-a="bypass">Pause 5 min</button>
+          <button class="act" data-a="close">Done</button>
+        </div>
+        <div class="note">"Reels open as posts" is untested — if reels break, turn it off.</div>
+      </div>
+    `;
+
+    const sheet = root.querySelector('.sheet');
+    const sync = () => {
+      root.querySelectorAll('[data-k]').forEach((el) => {
+        const k = el.dataset.k;
+        if (el.type === 'checkbox') el.checked = !!settings[k];
+        else el.value = settings[k];
+      });
+    };
+    sync();
+
+    root.querySelector('.fab').addEventListener('click', () => {
+      sheet.classList.toggle('open');
+      sync();
+    });
+
+    root.querySelectorAll('[data-k]').forEach((el) => {
+      el.addEventListener('change', () => {
+        const k = el.dataset.k;
+        settings[k] = el.type === 'checkbox' ? el.checked : el.value;
+        saveSettings(settings);
+        applyStyles();
+        scheduleCosmetics();
+      });
+    });
+
+    root.querySelectorAll('[data-a]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (btn.dataset.a === 'bypass') {
+          settings.bypassUntil = Date.now() + 5 * 60 * 1000;
+          saveSettings(settings);
+          applyStyles();
+          sheet.classList.remove('open');
+          console.info('[IG Focus] paused for 5 minutes');
+        } else {
+          sheet.classList.remove('open');
+        }
+      });
+    });
+
+    // Reachable even if the button fails to render: instagram.com/#igfocus
+    const openFromHash = () => {
+      if (location.hash === '#igfocus') { sheet.classList.add('open'); sync(); }
+    };
+    window.addEventListener('hashchange', openFromHash);
+    openFromHash();
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // Boot
+  // ─────────────────────────────────────────────────────────────────────────
+
+  // Route enforcement runs immediately at document-start — before Instagram boots — so a
+  // blocked URL never gets the chance to render.
+  enforce();
+
+  function onReady() {
+    applyStyles();
+    startObserver();
+    buildPanel();
+    onRouteChange();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', onReady, { once: true });
+  } else {
+    onReady();
+  }
+})();
