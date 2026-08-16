@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      2.2.0
+// @version      2.2.1
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v2.2.0 loaded — context:',
+  console.info('[IG Focus] v2.2.1 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -316,7 +316,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '2.2.0';
+  const VERSION = '2.2.1';
   let dbgEl = null;
 
   /*
@@ -592,7 +592,20 @@
         const vSnap = snapType !== 'none' && /\b(y|block|both)\b/.test(snapType);
         const scrolls = (cs.overflowY === 'auto' || cs.overflowY === 'scroll') &&
                         el.scrollHeight > el.clientHeight + 50;
-        const isReelScroller = vSnap || (fullBleed && scrolls);
+        /*
+         * REVERTED in 2.2.1 to snap-only.
+         *
+         * v2.2.0 also accepted "(fullBleed && scrolls)", and that made blocking strictly WORSE —
+         * from 2-3 swipes blocked down to none. Most likely cause: the wider test matched
+         * containers higher up the tree, and setting overflow-y:hidden on an OUTER container
+         * makes it non-scrollable, so the browser simply scrolls an ancestor instead. The
+         * overscroll-behavior:none guard does not help, because the element carrying it is no
+         * longer the thing doing the scrolling. Net result: the scroller we had partial control
+         * over was disabled and scrolling was handed to one we do not touch.
+         *
+         * fullBleed/scrolls are still computed, but only to feed the diagnostic below.
+         */
+        const isReelScroller = vSnap;
 
         // Record what we saw, so a failure is diagnosable from the phone.
         if (!reelDiag && (vSnap || scrolls)) {
