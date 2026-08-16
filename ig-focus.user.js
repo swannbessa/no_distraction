@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      1.5.0
+// @version      1.6.0
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v1.5.0 loaded — context:',
+  console.info('[IG Focus] v1.6.0 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -55,7 +55,7 @@
 
   const DEFAULTS = {
     fallback: '/direct/inbox/',
-    hideNotifications: true,   // notifications are a distraction vector
+    hideNotifications: false,  // reachable by default; toggle in the panel to hide
     hideMoreMenu: false,       // keep it — settings/logout live behind it
     allowExploreSearch: true,  // the search results page lives under /explore/search/
     rewriteReelToPost: false,  // UNVERIFIED: /p/<code>/ may render a reel without the infinite feed. Test before enabling.
@@ -89,7 +89,7 @@
   const RESERVED = new Set([
     'p', 'reel', 'reels', 'explore', 'direct', 'stories', 'accounts', 'about', 'developer',
     'legal', 'privacy', 'terms', 'api', 'graphql', 'ajax', 'challenge', 'oauth', 'session',
-    'emails', 'push', 'web', 'your_activity', 'archive', 'create', 'settings', 'saved',
+    'emails', 'push', 'web', 'your_activity', 'archive', 'settings', 'saved', 'notifications',
     'tv', 'igtv', 's', 'sharer', 'help', 'press', 'blog', 'business', 'creators', 'security',
     'directory', 'topics', 'locations', 'nametag', 'lite', 'download', 'qr', 'invites',
     'hashtag', 'explore_locations', 'igtv_series', 'reels_audio', 'ads', 'imgur',
@@ -119,6 +119,13 @@
 
     // Login/logout/2FA must keep working or you can get locked out.
     if (head === 'accounts') return { verdict: 'allow', why: 'account settings' };
+
+    // Notifications — reachable on request. Distraction-y, so the nav entry is toggleable,
+    // but the ROUTE is always allowed so the toggle can never strand you.
+    if (head === 'notifications') return { verdict: 'allow', why: 'notifications' };
+
+    // Posting: the create/story composer. Publishing is not the problem this tool solves.
+    if (head === 'create') return { verdict: 'allow', why: 'create / post a story' };
 
     /*
      * /explore/ is ALLOWED, which looks wrong but isn't. On mobile the search button is the
@@ -181,7 +188,7 @@
   // Gating state — survives reloads via sessionStorage
   // ─────────────────────────────────────────────────────────────────────────
 
-  let grant = { reelCode: null, storyUser: null, lastPath: null };
+  let grant = { reelCode: null, storyUser: null, storyOrigin: null, lastPath: null };
 
   try {
     const raw = sessionStorage.getItem(SS_GRANT);
@@ -228,7 +235,8 @@
       grant.lastPath = path;
       persistGrant();
       markRoute(path, c);
-      setScrollLock(false);   // leaving a reel must restore normal scrolling
+      // Do NOT force the lock off here: lockSnapScrollers() owns it now and will release it
+      // as soon as no vertical snap scroller remains on the page.
       return;
     }
 
@@ -255,18 +263,35 @@
     }
 
     if (c.verdict === 'story') {
-      // Allowed only if the previous route was that same user's profile. This also blocks
-      // auto-advance, which navigates to /stories/<someone-else>/ without user intent.
-      const fromTheirProfile = prev && normalize(prev) === '/' + c.user + '/';
-      if (fromTheirProfile || grant.storyUser === c.user) {
-        grant.storyUser = c.user;
+      /*
+       * Openable from two places, both deliberate acts: that user's own profile, or the
+       * messages area (Instagram shows story rings above the inbox). Everything else —
+       * crucially the auto-advance to the NEXT person's story — is refused.
+       */
+      const prevPath = prev ? normalize(prev) : '';
+      const fromTheirProfile = prevPath === '/' + c.user + '/';
+      const fromMessages = prevPath.startsWith('/direct/');
+      const sameSession = grant.storyUser === c.user;
+
+      if (fromTheirProfile || fromMessages || sameSession) {
+        if (!sameSession) {
+          grant.storyUser = c.user;
+          // Remember where this started so the end of the story returns there rather than
+          // dumping you at the generic landing route.
+          grant.storyOrigin = prevPath || safeFallback();
+        }
         grant.lastPath = path;
         persistGrant();
         markRoute(path, c);
-        setScrollLock(false);
         return;
       }
-      redirect(safeFallback(), 'story not opened from that profile');
+
+      // A different user's story => Instagram advanced on its own. Go back to the origin.
+      const back = grant.storyOrigin || safeFallback();
+      grant.storyUser = null;
+      grant.storyOrigin = null;
+      persistGrant();
+      redirect(back, 'story auto-advance blocked');
       return;
     }
 
@@ -291,7 +316,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '1.5.0';
+  const VERSION = '1.6.0';
   let dbgEl = null;
 
   function updateDebug() {
@@ -430,7 +455,6 @@
     for (const v of videos) {
       let el = v.parentElement;
       for (let i = 0; i < 10 && el && el !== document.body; i++) {
-        if (el.dataset.igfSnapKilled) { el = el.parentElement; continue; }
         let cs;
         try { cs = getComputedStyle(el); } catch (_) { break; }
         /*
@@ -442,6 +466,12 @@
         const snapType = cs.scrollSnapType || 'none';
         const snaps = snapType !== 'none' && /\b(y|block|both)\b/.test(snapType);
         if (snaps) {
+          /*
+           * Re-applied on EVERY sweep, deliberately. A one-shot guard here meant the first
+           * swipe was blocked and later ones were not: Instagram virtualises the reel list, so
+           * the scroller that exists when you land is not the scroller that exists after the
+           * first advance. Setting the same inline styles again is idempotent and cheap.
+           */
           el.dataset.igfSnapKilled = '1';
           el.style.setProperty('scroll-snap-type', 'none', 'important');
           el.style.setProperty('overflow-y', 'hidden', 'important');
@@ -457,6 +487,14 @@
         child.style.setProperty('scroll-snap-align', 'none', 'important');
       });
     }
+
+    /*
+     * Drive the event lock from the DOM rather than the route. A reel shared in a DM may open
+     * as an in-thread overlay that never changes the URL, in which case enforce() classifies
+     * the page as /direct/ and never locks anything. The presence of a vertical snap scroller
+     * is the reliable signal that a reel feed is on screen, whatever the address bar says.
+     */
+    setScrollLock(snapLocked > 0);
   }
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -778,11 +816,16 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
         <label>Allow search <input type="checkbox" data-k="allowExploreSearch"></label>
         <label>Reels open as posts <input type="checkbox" data-k="rewriteReelToPost"></label>
         <label>Landing route <input type="text" data-k="fallback"></label>
+        <div class="row">
+          <button class="act" data-go="/create/story/">Post a story</button>
+          <button class="act" data-go="/notifications/">Notifications</button>
+        </div>
         <div class="dbg" data-dbg>route: —</div>
         <div class="row">
           <button class="act" data-a="close">Done</button>
         </div>
-        <div class="note">"Reels open as posts" is untested — if reels break, turn it off.</div>
+        <div class="note">"Reels open as posts" is untested — if reels break, turn it off.
+        "Post a story" uses /create/story/, which I could not verify; tell me if it 404s.</div>
       </div>
     `;
 
@@ -811,6 +854,15 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
         saveSettings(settings);
         applyStyles();
         scheduleCosmetics();
+      });
+    });
+
+    // Quick actions. Instagram's own Create control is not reliably rendered on mobile web,
+    // so these navigate directly rather than depending on its nav chrome existing.
+    root.querySelectorAll('[data-go]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        sheet.classList.remove('open');
+        location.assign(btn.dataset.go);
       });
     });
 
