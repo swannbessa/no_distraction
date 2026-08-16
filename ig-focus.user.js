@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      1.8.0
+// @version      1.9.0
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v1.8.0 loaded — context:',
+  console.info('[IG Focus] v1.9.0 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -317,7 +317,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '1.8.0';
+  const VERSION = '1.9.0';
   let dbgEl = null;
 
   function updateDebug() {
@@ -425,6 +425,7 @@
 
   let scrollLocked = false;
   let snapLocked = 0;
+  let lastSnapSeen = 0;   // hysteresis: see the lock decision in lockSnapScrollers()
 
   const blockScrollEvent = (e) => { e.preventDefault(); e.stopPropagation(); };
   const blockScrollKey = (e) => {
@@ -498,7 +499,19 @@
      * the page as /direct/ and never locks anything. The presence of a vertical snap scroller
      * is the reliable signal that a reel feed is on screen, whatever the address bar says.
      */
-    setScrollLock(snapLocked > 0);
+    if (snapLocked > 0) lastSnapSeen = Date.now();
+
+    /*
+     * Lock if ANY of these hold — each covers a gap the others miss:
+     *   - a vertical snap scroller is on screen right now;
+     *   - the URL is a reel surface (covers the moment before the player mounts);
+     *   - one was seen within the last 1.5s (covers re-render gaps between sweeps).
+     * Releasing the instant detection blinks is what produced "there is still a point where I
+     * can scroll" — the lock flickered off while Instagram rebuilt the player.
+     */
+    const onReelRoute = /^\/reels?\//.test(location.pathname);
+    const recentlySeen = (Date.now() - lastSnapSeen) < 1500;
+    setScrollLock(snapLocked > 0 || onReelRoute || recentlySeen);
   }
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -643,22 +656,55 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
    * Messages link, which is the one nav item that is always present AND always allowed —
    * anchoring on Reels would fail once Reels is hidden, and on Home once Home is hidden.
    */
+  const PRIMARY_PATHS = ['/', '/explore/', '/reels/', '/direct/inbox/', '/notifications/'];
+
+  /*
+   * Seeding on any /direct link was wrong: in the inbox EVERY conversation row is a
+   * /direct/t/<id>/ link, so a thread row was mistaken for the nav bar. ensureFallbackBar()
+   * then concluded a native bar existed and deleted our replacement half a second after
+   * drawing it.
+   *
+   * A real nav is defined structurally instead: an ancestor holding at least TWO distinct
+   * primary destinations. A conversation list has many links but only ever one primary.
+   */
   function tagNavContainer() {
-    const anchor = document.querySelector('a[href^="/direct"]');
-    if (!anchor) return;
-    let container = anchor.closest('nav, [role="navigation"]');
-    if (!container) {
-      // Fall back to the nearest ancestor holding two or more distinct nav destinations.
-      let el = anchor.parentElement;
-      for (let i = 0; i < 6 && el; i++) {
-        if (el.querySelectorAll('a[href="/"], a[href="/explore/"], a[href="/reels/"]').length >= 2) {
-          container = el;
-          break;
+    document.querySelectorAll('[data-igfocus-nav]')
+      .forEach((e) => e.removeAttribute('data-igfocus-nav'));
+
+    const seeds = document.querySelectorAll(
+      'a[href="/"], a[href="/explore/"], a[href="/reels/"], a[href="/direct/inbox/"]');
+
+    for (const seed of seeds) {
+      let el = seed.parentElement;
+      for (let i = 0; i < 8 && el && el !== document.body; i++) {
+        const found = new Set();
+        el.querySelectorAll('a[href]').forEach((a) => {
+          const h = a.getAttribute('href');
+          if (PRIMARY_PATHS.indexOf(h) !== -1) found.add(h);
+        });
+        if (found.size >= 2) {
+          el.setAttribute('data-igfocus-nav', '1');
+          return;
         }
         el = el.parentElement;
       }
     }
-    if (container) container.setAttribute('data-igfocus-nav', '1');
+  }
+
+  /*
+   * offsetParent only reports display:none. Instagram can also park the nav at zero height,
+   * with visibility:hidden, or translated off-screen — all of which would read as "visible"
+   * and delete our replacement bar.
+   */
+  function isReallyVisible(el) {
+    if (!el) return false;
+    let cs, r;
+    try { cs = getComputedStyle(el); r = el.getBoundingClientRect(); } catch (_) { return false; }
+    if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+    if (parseFloat(cs.opacity || '1') === 0) return false;
+    if (r.width < 40 || r.height < 20) return false;
+    if (r.bottom < 0 || r.top > (window.innerHeight || 0)) return false;
+    return true;
   }
 
   /*
@@ -807,8 +853,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
 
   function ensureFallbackBar() {
     const nav = document.querySelector('[data-igfocus-nav="1"]');
-    // offsetParent is null when an element or an ancestor is display:none.
-    const nativeVisible = !!(nav && nav.offsetParent !== null);
+    const nativeVisible = isReallyVisible(nav);
 
     let host = document.getElementById('igfocus-bar');
     if (nativeVisible) {
