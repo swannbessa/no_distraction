@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      2.0.0
+// @version      2.1.0
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v2.0.0 loaded — context:',
+  console.info('[IG Focus] v2.1.0 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -317,8 +317,25 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '2.0.0';
+  const VERSION = '2.1.0';
   let dbgEl = null;
+
+  /*
+   * "Post a story" depends on finding Instagram's own create control by accessible name, and
+   * it is not being found. Rather than guess at more names, list the short aria-labels that
+   * actually exist on the page so the real one can be read straight off the phone.
+   */
+  function sampleActionLabels() {
+    try {
+      const seen = new Set();
+      for (const el of document.querySelectorAll('[aria-label]')) {
+        const n = (el.getAttribute('aria-label') || '').trim();
+        if (n && n.length <= 24 && n.split(/\s+/).length <= 3) seen.add(n);
+        if (seen.size >= 24) break;
+      }
+      return seen.size ? Array.from(seen).join(', ') : '(none found)';
+    } catch (e) { return '(error)'; }
+  }
 
   function updateDebug() {
     if (!dbgEl) return;
@@ -341,7 +358,8 @@
         '  nav: ' + (document.querySelector('[data-igfocus-nav="1"]') ? 'tagged' : 'NOT FOUND') + '\n' +
         'injected: ' + document.querySelectorAll('[data-igf-item]').length + '/2' +
         '  bar: ' + (document.getElementById('igfocus-bar') ? 'shown' : 'hidden') +
-        '  user: ' + (settings.username || 'unknown');
+        '  user: ' + (settings.username || 'unknown') + '\n' +
+        'labels: ' + sampleActionLabels();
     } catch (e) {
       dbgEl.textContent = 'v' + VERSION + '\ndebug unavailable: ' + e;
     }
@@ -470,13 +488,63 @@
     if (el.dataset.igfPinned) return;
     el.dataset.igfPinned = '1';
     const pinnedAt = el.scrollTop;
+    el.dataset.igfPinnedAt = String(pinnedAt);   // used to identify the slide you arrived on
     el.addEventListener('scroll', () => {
       if (!el.dataset.igfPinned) return;
       if (Math.abs(el.scrollTop - pinnedAt) > 1) el.scrollTop = pinnedAt;
     }, { passive: true });
   }
 
+  /*
+   * Defence in depth, and honestly the one that should have come first: even if a scroll gets
+   * through, there is nothing to see. Every slide except the one you arrived on is blacked
+   * out and its video paused.
+   *
+   * This is strictly better than fighting the scroll, because it does not depend on winning a
+   * race against Instagram's own scroll animation — it removes the reward instead of the
+   * mechanism. Audio is stopped too, otherwise a blacked-out reel would still play sound.
+   */
+  function blankOtherReels() {
+    document.querySelectorAll('[data-igf-snap-killed]').forEach((scroller) => {
+      const pinnedAt = parseFloat(scroller.dataset.igfPinnedAt || '0');
+      const slides = Array.from(scroller.children);
+      if (slides.length < 2) return;
+
+      for (const slide of slides) {
+        const h = slide.offsetHeight || 1;
+        const isCurrent = Math.abs(slide.offsetTop - pinnedAt) < h / 2;
+
+        if (isCurrent) {
+          if (slide.dataset.igfBlanked) {
+            delete slide.dataset.igfBlanked;
+            slide.style.removeProperty('opacity');
+            slide.style.removeProperty('background');
+            slide.style.removeProperty('pointer-events');
+          }
+          continue;
+        }
+
+        if (!slide.dataset.igfBlanked) {
+          slide.dataset.igfBlanked = '1';
+          slide.style.setProperty('background', '#000', 'important');
+          slide.style.setProperty('opacity', '0', 'important');
+          slide.style.setProperty('pointer-events', 'none', 'important');
+        }
+        // Re-pause every pass: Instagram restarts playback when a slide scrolls into view.
+        slide.querySelectorAll('video').forEach((v) => {
+          try { v.pause(); v.muted = true; v.removeAttribute('autoplay'); } catch (_) {}
+        });
+      }
+    });
+  }
+
   function unpinAll() {
+    document.querySelectorAll('[data-igf-blanked]').forEach((el) => {
+      delete el.dataset.igfBlanked;
+      el.style.removeProperty('opacity');
+      el.style.removeProperty('background');
+      el.style.removeProperty('pointer-events');
+    });
     document.querySelectorAll('[data-igf-pinned]').forEach((el) => {
       delete el.dataset.igfPinned;
       el.style.removeProperty('overflow-y');
@@ -532,7 +600,7 @@
      * the page as /direct/ and never locks anything. The presence of a vertical snap scroller
      * is the reliable signal that a reel feed is on screen, whatever the address bar says.
      */
-    if (snapLocked > 0) lastSnapSeen = Date.now();
+    if (snapLocked > 0) { lastSnapSeen = Date.now(); blankOtherReels(); }
 
     /*
      * Lock if ANY of these hold — each covers a gap the others miss:
@@ -858,6 +926,8 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
    * hiding rules cannot accidentally match it.
    */
   const BAR_ITEMS = [
+    { key: 'chat', href: '/direct/inbox/', label: 'Messages',
+      d: 'M21 11.5a8.4 8.4 0 0 1-9 8.4 9.6 9.6 0 0 1-2.6-.4L4 21l1.6-4.2A8.2 8.2 0 0 1 3 11.5a8.4 8.4 0 0 1 9-8.4 8.4 8.4 0 0 1 9 8.4Z' },
     { key: 'search', href: '/explore/', label: 'Search',
       d: 'M10.5 3a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15Zm10 18-5.2-5.2' },
     { key: 'notifications', href: '/notifications/', label: 'Notifications',
