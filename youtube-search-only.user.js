@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube: Search Only
 // @namespace    swann.youtube-search-only
-// @version      1.5.1
+// @version      1.5.2
 // @description  Removes YouTube Shorts, recommendations, comments and ads. Videos are reachable only through YouTube's own search.
 // @author       swann
 // @match        *://*.youtube.com/*
@@ -415,6 +415,12 @@
     // And the title element itself, for the case where the carousel tag differs
     // from both spellings above but the title is still reachable.
     'carousel-title-view-model:has([aria-label*="Show comments" i])',
+    // Unscoped, because the carousel's own tag name could not be confirmed from
+    // a real rendered DOM (WKWebView will not run headless in this sandbox, and
+    // curl only returns the pre-render shell). "Show comments" comes straight
+    // from rightChevronA11yText and is distinctive enough to stand alone.
+    '[aria-label*="Show comments" i]',
+    '[aria-label="Comments" i]',
     // the engagement panel that hosts the section, both platforms. Keyed on the
     // comments identifier only — never the panel element itself.
     '[target-id="engagement-panel-comments-section"]',
@@ -728,7 +734,7 @@
     return removed;
   }
 
-  const VERSION = '1.5.1';
+  const VERSION = '1.5.2';
   let dbgEl = null;
 
   function ensureDebugPanel() {
@@ -766,7 +772,7 @@
       `route: ${route}   html[data-yso-route]=${document.documentElement.getAttribute('data-yso-route')}\n` +
       `search box: ${searchInput ? 'present' : 'MISSING'}   result items: ${results}\n` +
       `hidden by css: ${removed}\n` +
-      `(css-only: nothing is removed from the DOM)\n` +
+      `comments row: ${lastCommentsEntry || '(not found)'}\n` +
       `(tap to dismiss)`;
   }
 
@@ -895,6 +901,78 @@
       video.addEventListener('ended', () => {
         if (CONFIG.killAutoplay) { try { video.pause(); } catch (_) {} }
       });
+    }
+  }
+
+  /* ==========================================================================
+   * 5a. COMMENTS ENTRY ROW — text-based fallback
+   *
+   * The clickable "Comments 3.3K" row survived three attempts at a CSS rule
+   * because its element name could not be established: YouTube renders it
+   * client-side, curl returns only the pre-render shell, and view-model names
+   * in the payload do not reliably become custom-element tags (many render as
+   * plain divs). So this stops trying to name it and identifies it the one way
+   * that is stable — by its visible text.
+   *
+   * Deliberately narrow, because this is the only remaining code that writes to
+   * a YouTube-owned node and DOM writes are what caused the search bug:
+   *   - watch pages only
+   *   - stops at the smallest ancestor that still looks like a row (< 60
+   *     descendants), so it cannot swallow the description or the player
+   *   - never crosses an element containing the video
+   *   - re-applies every pass instead of marking, because incremental-dom may
+   *     wipe an inline style it owns and a marker would stop us restoring it
+   * ======================================================================== */
+
+  const COMMENT_LABELS = ['Comments', 'Commentaires', 'Kommentare', 'Comentarios', 'Commenti'];
+
+  let lastCommentsEntry = '';
+
+  function hideCommentsEntry() {
+    if (!CONFIG.hideComments) return;
+    if (!/^\/watch/.test(location.pathname)) return;
+
+    const xp = COMMENT_LABELS
+      .map((l) => `normalize-space(text())="${l}"`)
+      .join(' or ');
+
+    let snap;
+    try {
+      snap = document.evaluate(
+        `//*[${xp}]`, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null
+      );
+    } catch (_) {
+      return;
+    }
+
+    for (let i = 0; i < snap.snapshotLength; i++) {
+      let node = snap.snapshotItem(i);
+      let row = null;
+
+      // Climb to the largest ancestor that is still row-sized.
+      for (let d = 0; d < 5 && node && node !== document.body; d++) {
+        let count;
+        try { count = node.querySelectorAll('*').length; } catch (_) { break; }
+        if (count > 60) break;                                  // past the row
+        if (node.querySelector('video, .html5-video-player')) break;  // never the player
+        row = node;
+        node = node.parentElement;
+      }
+
+      if (!row || row === document.body || row === document.documentElement) continue;
+
+      if (CONFIG.debug) {
+        lastCommentsEntry =
+          row.tagName.toLowerCase() +
+          (row.className && typeof row.className === 'string'
+            ? '.' + row.className.trim().split(/\s+/).slice(0, 2).join('.')
+            : '');
+        continue; // debug mode must not mutate
+      }
+
+      if (row.style.display !== 'none') {
+        row.style.setProperty('display', 'none', 'important');
+      }
     }
   }
 
@@ -1108,6 +1186,7 @@
     // /results -> /results. Counting is debug-only and touches nothing.
     if (CONFIG.debug) countSuppressed(root);
     killAutoplay();
+    hideCommentsEntry();
     skipVideoAd();
     undoAdblockEnforcement();
 
