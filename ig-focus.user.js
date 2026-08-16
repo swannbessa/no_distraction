@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      3.2.0
+// @version      3.2.1
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v3.2.0 loaded — context:',
+  console.info('[IG Focus] v3.2.1 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -381,7 +381,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '3.2.0';
+  const VERSION = '3.2.1';
   let dbgEl = null;
 
   /*
@@ -1248,10 +1248,19 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
      * mid-conversation anyway; the thread's own back arrow returns you to the inbox, where the
      * bar reappears. The inbox list keeps it, since that was the original reason for building it.
      */
-    const inThread = /^\/direct\/t\//.test(normalize(location.pathname));
+    /*
+     * Surfaces where our bar must get out of the way:
+     *   - inside a conversation, where it sits over the message composer;
+     *   - inside the story composer, where it covers the publish button and the editing
+     *     controls along the bottom edge.
+     * Both have their own way back, so hiding it strands nobody.
+     */
+    const path = normalize(location.pathname);
+    const inThread = /^\/direct\/t\//.test(path);
+    const inComposer = /^\/create\//.test(path);
 
     let host = document.getElementById('igfocus-bar');
-    if (inThread) {
+    if (inThread || inComposer) {
       if (host) { host.remove(); barRoot = null; }
       document.documentElement.removeAttribute('data-igfocus-bar');
       return;
