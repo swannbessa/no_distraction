@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      2.5.1
+// @version      3.0.0
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v2.5.1 loaded — context:',
+  console.info('[IG Focus] v3.0.0 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -235,8 +235,7 @@
       grant.lastPath = path;
       persistGrant();
       markRoute(path, c);
-      // Do NOT force the lock off here: lockSnapScrollers() owns it now and will release it
-      // as soon as no vertical snap scroller remains on the page.
+      // Containment is DOM-driven (reelSweep) and releases itself when no reel is on screen.
       return;
     }
 
@@ -255,7 +254,8 @@
         grant.lastPath = path;
         persistGrant();
         markRoute(path, c);
-        setScrollLock(true);
+        reelAnchor = c.code;   // pin the anchor so any advance is detectable
+        reelSweep();
         return;
       }
       redirect(safeFallback(), 'reel not opened from a DM');
@@ -306,6 +306,7 @@
     const key = location.pathname + location.search;
     if (key === lastHandled) return; // de-dupe: several signals fire for one navigation
     lastHandled = key;
+    if (reelAnchorGuard()) return;   // an advance was undone; enforce() would fight the redirect
     enforce();
     scheduleCosmetics();
     updateDebug();
@@ -316,7 +317,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '2.5.1';
+  const VERSION = '3.0.0';
   let dbgEl = null;
 
   /*
@@ -338,7 +339,7 @@
 
   function updateDebug() {
     if (!dbgEl) return;
-    // scrollLocked and backHidden are declared further down; a call during module evaluation
+    // contained/backHidden are declared further down; a call during module evaluation
     // would hit the temporal dead zone and throw, killing the script. Diagnostics must never
     // be able to break the thing they diagnose.
     try {
@@ -351,8 +352,7 @@
         'verdict: ' + c.verdict + '  (' + c.why + ')\n' +
         'prev: ' + (grant.lastPath || '—') + '\n' +
         'reel grant: ' + (grant.reelCode || '—') + '  story: ' + (grant.storyUser || '—') + '\n' +
-        'scrollLock: ' + (scrollLocked ? 'ON' : 'off') +
-        '  snapKilled: ' + snapLocked +
+        'collapsed: ' + contained + '  anchor: ' + (reelAnchor || '—') +
         '  backHidden: ' + backHidden +
         '  nav: ' + (document.querySelector('[data-igfocus-nav="1"]') ? 'tagged' : 'NOT FOUND') + '\n' +
         'injected: ' + document.querySelectorAll('[data-igf-item]').length + '/2' +
@@ -424,245 +424,188 @@
   setInterval(onRouteChange, 400);
 
   // ─────────────────────────────────────────────────────────────────────────
-  // Scroll lock for a granted reel
+  // Reel containment
+  //
+  // Rewritten after four failed attempts. What the previous versions got wrong:
+  //
+  // 1. SELF-POISONING DETECTOR. Detection read scroll-snap-type and overflow-y via
+  //    getComputedStyle, then the "fix" wrote scroll-snap-type:none and overflow-y:hidden onto
+  //    the very element it had matched. On the next sweep that element matched NEITHER test, so
+  //    the lock released. That is exactly "2-3 swipes blocked, then free", and widening the test
+  //    in v2.2.0 only poisoned more elements faster — hence the regression.
+  //
+  // 2. overflow-y:hidden DOES NOT STOP PROGRAMMATIC SCROLLING. A hidden box is still a scroll
+  //    container; only user panning is suppressed. Instagram advances with
+  //    scrollContainer.scrollTop += delta, which succeeds regardless.
+  //
+  // 3. touchmove + preventDefault CANNOT WORK ON iOS. While a scroll is in motion, including
+  //    inertial deceleration, WebKit delivers no touch events to JS at all (WebKit bug 191218).
+  //    There is no event to cancel, and a gesture already begun may not be cancelled anyway.
+  //
+  // What replaces them, in order of who does the real work:
+  //
+  //   A. COLLAPSE — display:none every slide except the one you arrived on. This removes the
+  //      scroll RANGE instead of fighting whoever uses it: scrollHeight === clientHeight, so
+  //      even scrollTop += delta clamps to zero. No pin, no listener, no race to lose.
+  //   B. touch-action:none on the scroller AND its descendants. Declarative, evaluated by the
+  //      UI process at touch-BEGIN before a gesture exists, and it suppresses momentum. Must sit
+  //      on the scroller itself — on an ancestor it is discarded at the first scroll container.
+  //      It is never read back by detection, so re-applying it every sweep is safe.
+  //   C. ANCHOR-SHORTCODE GUARD — if the URL's media shortcode changes, undo it. Advancing
+  //      mutates the shortcode, so this catches whatever A and B miss.
+  //
+  // C is also why gating looked inert: a reel opened from a DM lands on /p/<shortcode>/, which
+  // classify() allows unconditionally so that photos and carousels keep working.
   // ─────────────────────────────────────────────────────────────────────────
 
-  /*
-   * Two independent mechanisms, because we cannot rely on knowing WHICH surface a DM-shared
-   * reel opens into. Instagram has three: /reel/<code>/ (permalink), /reels/<code>/ (the
-   * immersive infinite player), and an in-thread overlay that changes no URL at all.
-   *
-   * (1) SNAP KILLER — surface-independent, and the one that actually matters.
-   *     Instagram's reel feed scrolls by CSS scroll-snap. Nothing else in the app does: DM
-   *     threads, profile grids and post permalinks are all ordinary scrollers. So finding a
-   *     vertical scroll-snap container and disabling it kills reel-to-reel advancing without
-   *     needing to know the route, and without touching legitimate scrolling anywhere else.
-   *     Searching upward from <video> elements keeps this cheap — there are only ever a few.
-   *
-   * (2) EVENT LOCK — belt and braces for a granted reel permalink, and REMOVABLE. The v1.0
-   *     version attached window listeners permanently, so once a single reel had been opened
-   *     scrolling stayed broken app-wide, including in DMs.
-   */
+  let reelDiag = '';
+  let contained = 0;        // slides collapsed on the last sweep
+  let reelAnchor = null;    // the shortcode we are permitted to sit on
 
-  let scrollLocked = false;
-  let snapLocked = 0;
-  let lastSnapSeen = 0;
-  let reelDiag = '';   // hysteresis: see the lock decision in lockSnapScrollers()
-
-  const blockScrollEvent = (e) => { e.preventDefault(); e.stopPropagation(); };
-  const blockScrollKey = (e) => {
-    if (['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', ' ', 'Spacebar'].includes(e.key)) {
-      blockScrollEvent(e);
+  // Media shortcode for any surface a reel can appear on.
+  function mediaCode(pathname) {
+    const seg = segments(pathname);
+    const head = seg[0];
+    if (head === 'p' || head === 'reel') {
+      return SHORTCODE_RE.test(seg[1] || '') ? seg[1] : null;
     }
-  };
-
-  function setScrollLock(on) {
-    if (on === scrollLocked) return;
-    scrollLocked = on;
-
-    // touchmove MUST be {passive:false} — a passive listener cannot preventDefault, and touch
-    // is the only gesture that matters on a phone. The same options object shape must be used
-    // for removeEventListener or the handler is never detached.
-    const opts = { passive: false, capture: true };
-    if (on) {
-      window.addEventListener('touchmove', blockScrollEvent, opts);
-      window.addEventListener('wheel', blockScrollEvent, opts);
-      window.addEventListener('keydown', blockScrollKey, { capture: true });
-    } else {
-      window.removeEventListener('touchmove', blockScrollEvent, opts);
-      window.removeEventListener('wheel', blockScrollEvent, opts);
-      window.removeEventListener('keydown', blockScrollKey, { capture: true });
+    if (head === 'reels') {
+      if (seg[1] === 'audio') return null;   // audio-keyed feed, never an anchor
+      return SHORTCODE_RE.test(seg[1] || '') ? seg[1] : null;
     }
-    console.info('[IG Focus] scroll lock ' + (on ? 'ON' : 'off'));
+    return null;
   }
 
   /*
-   * The decisive lock: pin scrollTop.
-   *
-   * preventDefault on touchmove has two holes, and both were being hit. It cannot cancel a
-   * gesture that is already in flight, and it does nothing at all against programmatic scroll
-   * — which is exactly how Instagram's snap animation advances to the next reel. Hence "I have
-   * to try a few times but I still can".
-   *
-   * Watching the scroll event and writing the position straight back closes both: whatever
-   * moves the scroller, touch or script, it is put back on the next frame. Scoped only to
-   * containers the vertical-snap test already identified as reel feeds.
+   * Find the reel scroller WITHOUT reading any property we later overwrite — that is the bug
+   * that made every previous version release itself on the second sweep.
    */
-  function pinScroller(el) {
-    if (el.dataset.igfPinned) return;
-    el.dataset.igfPinned = '1';
-    const pinnedAt = el.scrollTop;
-    el.dataset.igfPinnedAt = String(pinnedAt);   // used to identify the slide you arrived on
-    el.addEventListener('scroll', () => {
-      if (!el.dataset.igfPinned) return;
-      if (Math.abs(el.scrollTop - pinnedAt) > 1) el.scrollTop = pinnedAt;
-    }, { passive: true });
+  function findReelScroller() {
+    const vh = window.innerHeight || 0;
+    for (const v of document.querySelectorAll('video')) {
+      let r;
+      try { r = v.getBoundingClientRect(); } catch (_) { continue; }
+      if (vh === 0 || r.height < vh * 0.6) continue;   // an inline DM video, not a reel
+
+      let el = v.parentElement;
+      for (let i = 0; i < 14 && el && el !== document.body; i++) {
+        if (el.scrollHeight > el.clientHeight + 50 && el.clientHeight > vh * 0.5) return el;
+        el = el.parentElement;
+      }
+      const main = document.querySelector('main[role="main"]');
+      if (main && main.scrollHeight > main.clientHeight + 50) return main;
+    }
+    return null;
   }
 
-  /*
-   * Defence in depth, and honestly the one that should have come first: even if a scroll gets
-   * through, there is nothing to see. Every slide except the one you arrived on is blacked
-   * out and its video paused.
-   *
-   * This is strictly better than fighting the scroll, because it does not depend on winning a
-   * race against Instagram's own scroll animation — it removes the reward instead of the
-   * mechanism. Audio is stopped too, otherwise a blacked-out reel would still play sound.
-   */
-  function blankOtherReels() {
-    document.querySelectorAll('[data-igf-snap-killed]').forEach((scroller) => {
-      const pinnedAt = parseFloat(scroller.dataset.igfPinnedAt || '0');
-      const slides = Array.from(scroller.children);
-      if (slides.length < 2) return;
+  // Which direct child is on screen. getBoundingClientRect, not offsetTop — offsetTop is
+  // measured from offsetParent, which is not the scroller unless it happens to be positioned.
+  function currentSlide(scroller) {
+    let top;
+    try { top = scroller.getBoundingClientRect().top; } catch (_) { return null; }
+    let best = null, bestD = Infinity;
+    for (const child of scroller.children) {
+      let r;
+      try { r = child.getBoundingClientRect(); } catch (_) { continue; }
+      const d = Math.abs(r.top - top);
+      if (d < bestD) { bestD = d; best = child; }
+    }
+    return best;
+  }
 
-      for (const slide of slides) {
-        const h = slide.offsetHeight || 1;
-        const isCurrent = Math.abs(slide.offsetTop - pinnedAt) < h / 2;
+  function killPan(scroller) {
+    scroller.style.setProperty('touch-action', 'none', 'important');
+    // NOT inherited: every descendant needs it explicitly or panning resumes over them.
+    scroller.querySelectorAll('*').forEach((n) => {
+      if (n.style) n.style.setProperty('touch-action', 'none', 'important');
+    });
+  }
 
-        if (isCurrent) {
-          if (slide.dataset.igfBlanked) {
-            delete slide.dataset.igfBlanked;
-            slide.style.removeProperty('opacity');
-            slide.style.removeProperty('background');
-            slide.style.removeProperty('pointer-events');
+  function releaseReel() {
+    contained = 0;
+    reelAnchor = null;
+    document.querySelectorAll('[data-igf-collapsed]').forEach((el) => {
+      delete el.dataset.igfCollapsed;
+      el.style.removeProperty('display');
+    });
+    document.querySelectorAll('[data-igf-contained]').forEach((el) => {
+      delete el.dataset.igfContained;
+      el.style.removeProperty('touch-action');
+      el.querySelectorAll('*').forEach((n) => n.style && n.style.removeProperty('touch-action'));
+    });
+  }
+
+  function containReel() {
+    const scroller = findReelScroller();
+    if (!scroller) { reelDiag = 'no scroller'; return false; }
+
+    scroller.dataset.igfContained = '1';
+    killPan(scroller);
+
+    const anchor = currentSlide(scroller);
+    let n = 0;
+    // Guard: if the virtualiser has unmounted the anchor, collapsing would blank everything.
+    if (anchor && scroller.children.length > 1) {
+      for (const slide of scroller.children) {
+        if (slide === anchor) {
+          if (slide.dataset.igfCollapsed) {
+            delete slide.dataset.igfCollapsed;
+            slide.style.removeProperty('display');
           }
           continue;
         }
-
-        if (!slide.dataset.igfBlanked) {
-          slide.dataset.igfBlanked = '1';
-          slide.style.setProperty('background', '#000', 'important');
-          slide.style.setProperty('opacity', '0', 'important');
-          slide.style.setProperty('pointer-events', 'none', 'important');
-        }
-        // Re-pause every pass: Instagram restarts playback when a slide scrolls into view.
-        slide.querySelectorAll('video').forEach((v) => {
-          try { v.pause(); v.muted = true; v.removeAttribute('autoplay'); } catch (_) {}
-        });
+        slide.dataset.igfCollapsed = '1';
+        slide.style.setProperty('display', 'none', 'important');
+        slide.querySelectorAll('video').forEach((v) => { try { v.pause(); } catch (_) {} });
+        n++;
       }
-    });
+    }
+    contained = n;
+    reelDiag = scroller.clientHeight + 'px, ' + scroller.children.length +
+               ' slides, ' + n + ' collapsed';
+    return true;
   }
 
-  function unpinAll() {
-    document.querySelectorAll('[data-igf-blanked]').forEach((el) => {
-      delete el.dataset.igfBlanked;
-      el.style.removeProperty('opacity');
-      el.style.removeProperty('background');
-      el.style.removeProperty('pointer-events');
-    });
-    document.querySelectorAll('[data-igf-pinned]').forEach((el) => {
-      delete el.dataset.igfPinned;
-      el.style.removeProperty('overflow-y');
-      el.style.removeProperty('scroll-snap-type');
-      el.style.removeProperty('overscroll-behavior');
-      delete el.dataset.igfSnapKilled;
-    });
-  }
-
-  function lockSnapScrollers() {
-    snapLocked = 0;
-    reelDiag = '';
+  /*
+   * Is a reel feed on screen? Keyed on a full-screen <video> — true of every reel surface,
+   * false of a DM thread, a profile grid and a photo post.
+   */
+  function reelSurfacePresent() {
     const vh = window.innerHeight || 0;
-    const videos = document.querySelectorAll('video');
-
-    for (const v of videos) {
-      let vr;
-      try { vr = v.getBoundingClientRect(); } catch (_) { continue; }
-
-      /*
-       * Is this a full-screen player, or a video inline in a DM thread? A reel fills the
-       * viewport; a video in a conversation is a small bubble. This distinction is what lets
-       * the second detection path below run without breaking scrolling in messages.
-       */
-      const fullBleed = vh > 0 && vr.height >= vh * 0.6;
-
-      let el = v.parentElement;
-      for (let i = 0; i < 12 && el && el !== document.body; i++) {
-        let cs;
-        try { cs = getComputedStyle(el); } catch (_) { break; }
-
-        /*
-         * TWO detection paths, because the snap-only one has evidently been finding nothing:
-         *
-         * (a) VERTICAL scroll-snap. Carousels snap HORIZONTALLY and must keep working, so the
-         *     axis check separates them: "y mandatory" is ours, "x mandatory" is not.
-         * (b) Any real vertical scroller wrapping a full-screen video. Instagram may drive the
-         *     reel feed with a virtualised list and touch handlers rather than CSS snap, in
-         *     which case (a) matches nothing at all — which would explain why every previous
-         *     attempt failed silently.
-         */
-        const snapType = cs.scrollSnapType || 'none';
-        const vSnap = snapType !== 'none' && /\b(y|block|both)\b/.test(snapType);
-        const scrolls = (cs.overflowY === 'auto' || cs.overflowY === 'scroll') &&
-                        el.scrollHeight > el.clientHeight + 50;
-        /*
-         * REVERTED in 2.2.1 to snap-only.
-         *
-         * v2.2.0 also accepted "(fullBleed && scrolls)", and that made blocking strictly WORSE —
-         * from 2-3 swipes blocked down to none. Most likely cause: the wider test matched
-         * containers higher up the tree, and setting overflow-y:hidden on an OUTER container
-         * makes it non-scrollable, so the browser simply scrolls an ancestor instead. The
-         * overscroll-behavior:none guard does not help, because the element carrying it is no
-         * longer the thing doing the scrolling. Net result: the scroller we had partial control
-         * over was disabled and scrolling was handed to one we do not touch.
-         *
-         * fullBleed/scrolls are still computed, but only to feed the diagnostic below.
-         */
-        const isReelScroller = vSnap;
-
-        // Record what we saw, so a failure is diagnosable from the phone.
-        if (!reelDiag && (vSnap || scrolls)) {
-          reelDiag = (fullBleed ? 'full' : 'small') + ' snap=' + snapType +
-                     ' ovf=' + cs.overflowY + ' sh/ch=' + el.scrollHeight + '/' + el.clientHeight;
-        }
-
-        if (isReelScroller) {
-          /*
-           * Re-applied on EVERY sweep, deliberately. A one-shot guard here meant the first
-           * swipe was blocked and later ones were not: Instagram virtualises the reel list, so
-           * the scroller that exists when you land is not the scroller that exists after the
-           * first advance. Setting the same inline styles again is idempotent and cheap.
-           */
-          el.dataset.igfSnapKilled = '1';
-          el.style.setProperty('scroll-snap-type', 'none', 'important');
-          el.style.setProperty('overflow-y', 'hidden', 'important');
-          el.style.setProperty('overscroll-behavior', 'none', 'important');
-          pinScroller(el);
-          snapLocked++;
-        }
-        el = el.parentElement;
-      }
+    if (!vh) return false;
+    for (const v of document.querySelectorAll('video')) {
+      try {
+        const r = v.getBoundingClientRect();
+        if (r.height >= vh * 0.6 && r.width > 0) return true;
+      } catch (_) {}
     }
-    // Children carrying scroll-snap-align keep pulling focus even once the parent is neutered.
-    if (snapLocked) {
-      document.querySelectorAll('[data-igf-snap-killed] > *').forEach((child) => {
-        child.style.setProperty('scroll-snap-align', 'none', 'important');
-      });
+    return false;
+  }
+
+  function reelSweep() {
+    if (!reelSurfacePresent()) {
+      if (contained || reelAnchor) releaseReel();
+      reelDiag = '';
+      return;
     }
+    if (!reelAnchor) reelAnchor = mediaCode(normalize(location.pathname));
+    containReel();
+  }
 
-    /*
-     * Drive the event lock from the DOM rather than the route. A reel shared in a DM may open
-     * as an in-thread overlay that never changes the URL, in which case enforce() classifies
-     * the page as /direct/ and never locks anything. The presence of a vertical snap scroller
-     * is the reliable signal that a reel feed is on screen, whatever the address bar says.
-     */
-    if (snapLocked > 0) { lastSnapSeen = Date.now(); blankOtherReels(); }
-
-    /*
-     * Lock if ANY of these hold — each covers a gap the others miss:
-     *   - a vertical snap scroller is on screen right now;
-     *   - the URL is a reel surface (covers the moment before the player mounts);
-     *   - one was seen within the last 1.5s (covers re-render gaps between sweeps).
-     * Releasing the instant detection blinks is what produced "there is still a point where I
-     * can scroll" — the lock flickered off while Instagram rebuilt the player.
-     */
-    const onReelRoute = /^\/reels?\//.test(location.pathname);
-    const recentlySeen = (Date.now() - lastSnapSeen) < 1500;
-    const shouldLock = snapLocked > 0 || onReelRoute || recentlySeen;
-    setScrollLock(shouldLock);
-
-    // Fully release once we are clear of reels, or the pin would freeze an unrelated scroller
-    // that later reuses the same element.
-    if (!shouldLock) unpinAll();
+  /*
+   * Last line of defence: if the shortcode changed while a reel feed is on screen, Instagram
+   * advanced despite A and B. Undo it.
+   */
+  function reelAnchorGuard() {
+    if (!reelSurfacePresent()) return false;
+    const code = mediaCode(normalize(location.pathname));
+    if (!code) return false;
+    if (!reelAnchor) { reelAnchor = code; return false; }
+    if (code === reelAnchor) return false;
+    console.info('[IG Focus] reel advance blocked: ' + reelAnchor + ' -> ' + code);
+    releaseReel();
+    redirect(safeFallback(), 'reel auto-advance');
+    return true;
   }
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -1204,7 +1147,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
   function sweep() {
     tagNavContainer();
     hideBackControls();
-    lockSnapScrollers();
+    reelSweep();
     injectNavItems();
     captureUsername();
     ensureFallbackBar();
