@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube: Search Only
 // @namespace    swann.youtube-search-only
-// @version      1.3.0
+// @version      1.4.0
 // @description  Removes YouTube Shorts, every recommendation surface, and ads. Videos are reachable only through YouTube's own search.
 // @author       swann
 // @match        *://*.youtube.com/*
@@ -220,6 +220,10 @@
     'ytd-guide-entry-renderer:has(a[href^="/shorts"])',
     'ytd-mini-guide-entry-renderer:has(a[href^="/shorts"])',
     'ytm-pivot-bar-item-renderer:has(.pivot-shorts)',
+    // The mobile Shorts tab is NOT an anchor — it renders as
+    // <div class="pivot-bar-item-tab ..." role="tab"> with targetId "shorts",
+    // so the href-based rules below never matched it.
+    'ytm-pivot-bar-item-renderer:has(.pivot-bar-item-tab.shorts)',
     'ytm-pivot-bar-item-renderer:has(a[href^="/shorts"])',
     'tp-yt-paper-tab:has(a[href$="/shorts"])',
     'yt-tab-shape:has(a[href$="/shorts"])',
@@ -404,44 +408,7 @@
     'tp-yt-paper-dialog:has(ytd-enforcement-message-view-model)',
   ];
 
-  /*
-   * Feed-item containers, used by the href sweep to answer "given this anchor,
-   * what is the whole card to remove?".
-   *
-   * DELIBERATELY ABSENT: ytd-item-section-renderer / ytm-item-section-renderer.
-   * They look like the right answer for a Shorts shelf sitting in search
-   * results, but they wrap the ENTIRE results block — .closest() would select
-   * one and the sweep would delete your search results.
-   */
-  const ITEM_CONTAINERS = [
-    'ytd-rich-item-renderer', 'ytd-rich-section-renderer', 'ytd-rich-grid-row',
-    'ytd-video-renderer', 'ytd-compact-video-renderer', 'ytd-grid-video-renderer',
-    'ytd-reel-item-renderer', 'ytd-reel-shelf-renderer', 'ytd-shelf-renderer',
-    'ytd-playlist-video-renderer',
-    'ytm-rich-item-renderer', 'ytm-rich-section-renderer',
-    'ytm-video-with-context-renderer', 'ytm-compact-video-renderer',
-    'ytm-reel-shelf-renderer', 'ytm-shelf-renderer', 'ytm-reel-item-renderer',
-    'ytm-media-item',
-    'yt-lockup-view-model', 'ytm-shorts-lockup-view-model',
-    'ytm-shorts-lockup-view-model-v2',
-  ];
-
-  /*
-   * Surfaces that must survive every purge. Checked before any removal.
-   * Each of these is a plausible-looking removal target that would break
-   * something you asked to keep: ytd-video-renderer IS the search-result item.
-   */
-  const PROTECTED = [
-    'ytd-search', 'ytm-search', '#movie_player', '.html5-video-player',
-    'ytd-comments', 'ytm-comment-section-renderer',
-    // Search UI, desktop and mobile. The mobile spellings matter: an iPhone
-    // gets m.youtube.com, so the ytd- names alone protect nothing there.
-    'ytd-searchbox', 'ytm-searchbox', '#search-input', '.searchbox',
-    '#searchbox', 'ytm-search-box-renderer', 'input[name="search_query"]',
-    'ytm-mobile-topbar-renderer', 'ytm-header',
-  ];
-
-  /* ==========================================================================
+      /* ==========================================================================
    * 1. PRE-PAINT CSS
    *
    * Injected at document-start, before YouTube's own stylesheets, so nothing is
@@ -454,9 +421,20 @@
    * ======================================================================== */
 
   function injectCSS() {
-    const shortsRules = SHORTS_SELECTORS.join(',\n');
-    const recRules = RECOMMENDATION_SELECTORS.join(',\n');
-    const adRules = AD_SELECTORS.join(',\n');
+    /*
+     * Route the stylesheet through the SAME validator the JS used.
+     *
+     * This matters far more than it looks. A comma-joined CSS selector list is
+     * all-or-nothing: if any ONE of the ~26 Shorts selectors is unparseable in
+     * this WebKit, the entire rule is discarded and every Shorts selector stops
+     * working — silently, with no error anywhere. Previously only the JS sweep
+     * validated selectors, so the stylesheet was the unvalidated half doing
+     * nearly all of the actual work.
+     */
+    if (!compiled) compileSelectors();
+    const shortsRules = compiled.shorts;
+    const recRules = compiled.recs;
+    const adRules = compiled.ads;
 
     const css = `
       ${CONFIG.killShorts ? `${shortsRules} { display: none !important; }` : ''}
@@ -465,7 +443,7 @@
 
       ${CONFIG.hideBottomBar ? `
       /* Bottom toolbar, every route. Not gated on data-yso-route. */
-      ${ALWAYS_HIDDEN_CHROME.join(',\n')} { display: none !important; }
+      ${compiled.alwaysChrome} { display: none !important; }
 
       /* Mobile YouTube reserves space at the bottom for the toolbar. With the
          bar gone that becomes dead space under the content, so reclaim it. */
@@ -485,10 +463,16 @@
       ytm-compact-video-renderer:has(a[href*="/shorts/"]),
       ytm-media-item:has(a[href*="/shorts/"]),
       yt-lockup-view-model:has(a[href*="/shorts/"]),
+      ytd-rich-grid-row:has(a[href*="/shorts/"]),
+      ytd-playlist-video-renderer:has(a[href*="/shorts/"]),
+      ytd-shelf-renderer:has(a[href*="/shorts/"]),
+      ytm-shelf-renderer:has(a[href*="/shorts/"]),
       /* A shelf whose header links to Shorts. Scoped with :has() so a section
          containing real results is never hit. */
-      ytd-item-section-renderer:has(> #contents > ytd-reel-shelf-renderer),
-      ytm-item-section-renderer:has(ytm-reel-shelf-renderer),
+      /* NOTE: no *-item-section-renderer:has(...reel-shelf...) rule here.
+         Mobile SEARCH *is* itemSectionRenderer, so if such a rule ever matched
+         it would hide the entire results list. Same footgun on desktop, where
+         reel shelves are direct children of #contents. */
       ytd-shelf-renderer:has(a[href^="/shorts"]),
       ytm-shelf-renderer:has(a[href^="/shorts"]) { display: none !important; }
       ` : ''}
@@ -508,12 +492,12 @@
          selector matches nothing there. data-yso-route is set by evaluate()
          at document-start, before first paint. The .yso-panel exemption keeps
          our own replacement panel visible inside a hidden container. */
-      html[data-yso-route="neutralize"] :is(${HOME_SELECTORS.join(',')}):not(:has(.yso-panel)) {
+      html[data-yso-route="neutralize"] :is(${compiled.home}):not(:has(.yso-panel)) {
         display: none !important;
       }
 
       /* Persistent chrome — hidden on home, never removed. See HOME_CHROME. */
-      html[data-yso-route="neutralize"] :is(${HOME_CHROME.join(',')}) {
+      html[data-yso-route="neutralize"] :is(${compiled.homeChrome}) {
         display: none !important;
       }
 
@@ -644,121 +628,27 @@
    * 3. DOM PURGE
    * ======================================================================== */
 
-  /** Never remove anything containing a surface you need. */
-  function isSafeToRemove(node) {
-    if (!node || node.nodeType !== 1) return false;
-    if (node === document.documentElement || node === document.body) return false;
-    for (const sel of PROTECTED) {
-      try {
-        if (node.matches?.(sel) || node.querySelector?.(sel)) return false;
-      } catch (_) {}
-    }
-    return true;
-  }
-
-  /**
-   * Second guard for the href sweep: never remove a subtree holding real videos.
-   *
-   * isSafeToRemove only knows a fixed list, so it cannot catch the general case
-   * where .closest() lands on an ancestor wrapping real content — the failure
-   * mode being deleting a chunk of your search results to kill one Short. Any
-   * regular /watch link inside the candidate vetoes removal; the sweep then
-   * neutralises the anchor alone, which is always safe.
-   */
-  function holdsRealContent(node) {
-    try {
-      return node.querySelectorAll('a[href*="/watch?v="]').length > 0;
-    } catch (_) {
-      return true; // cannot tell => assume yes => refuse to remove
-    }
-  }
-
   let removed = 0;
   let passes = 0;
-  const recentRemovals = [];
-
-  /*
-   * Subtrees that must never be touched, at any depth.
-   *
-   * PROTECTED only stops us removing a node that IS or CONTAINS one of these.
-   * It does nothing for a node INSIDE one — and the search box lives inside the
-   * header, so a selector that happened to match a header descendant could
-   * quietly break search with PROTECTED none the wiser.
-   */
-  const GUARDED_ANCESTORS = [
-    'ytm-header', 'ytm-mobile-topbar-renderer', '#header-bar',
-    'ytd-masthead', '#masthead-container',
-    'ytm-searchbox', 'ytd-searchbox', 'ytm-search-box-renderer',
-  ].join(',');
-
-  function insideGuardedSubtree(node) {
-    try {
-      return !!node.closest?.(GUARDED_ANCESTORS);
-    } catch (_) {
-      return false;
-    }
-  }
-
-  /**
-   * Hide a node. Deliberately HIDE, not remove — see the note on hardRemove().
-   */
-  function suppress(node, why) {
-    if (!isSafeToRemove(node)) return;
-    if (insideGuardedSubtree(node)) return;
-    // Idempotent: passes run repeatedly, and re-styling the same nodes every
-    // time is wasted work on a phone.
-    if (node.dataset && node.dataset.ysoHidden) return;
-
-    if (CONFIG.debug) {
-      node.setAttribute('data-yso-would-remove', why);
-      return;
-    }
-    try { node.dataset.ysoHidden = '1'; } catch (_) {}
-    node.style.setProperty('display', 'none', 'important');
-    removed++;
-    recentRemovals.unshift(why);
-    if (recentRemovals.length > 6) recentRemovals.pop();
-  }
-
-  /**
-   * Actually detach a node.
-   *
-   * ONLY used for the home feed container, and that restriction is the fix for
-   * "re-searching from the results page does nothing".
-   *
-   * YouTube's results list is framework-managed: on a new search it reconciles
-   * that same list against fresh data. If we have detached children it still
-   * holds references to, the update dies and the page appears frozen. Home is
-   * different — we discard the whole container once and YouTube never
-   * re-renders it in place, so removal there is safe and worth it (it stops the
-   * infinite scroller fetching pages you will never see).
-   *
-   * Everywhere else, hiding achieves the same visible result with none of the
-   * risk. This is also why cosmetic filter engines only ever hide.
-   */
-  function hardRemove(node, why) {
-    if (!isSafeToRemove(node)) return;
-    if (insideGuardedSubtree(node)) return;
-    if (CONFIG.debug) {
-      node.setAttribute('data-yso-would-remove', why);
-      return;
-    }
-    node.remove();
-    removed++;
-    // Keep the last few reasons so the on-screen panel can show WHAT is being
-    // removed on a page where something looks broken. This is the whole point:
-    // on iOS there is no console unless the phone is tethered to a Mac with Web
-    // Inspector enabled, which is far too much setup to answer "why is search
-    // empty". The sibling IG Focus script reached the same conclusion.
-    recentRemovals.unshift(why);
-    if (recentRemovals.length > 6) recentRemovals.pop();
-  }
 
   /* ==========================================================================
    * On-screen diagnostics (CONFIG.debug only)
    * ======================================================================== */
 
-  const VERSION = '1.3.0';
+  /** Debug-only: how many elements the stylesheet is currently hiding. */
+  function countSuppressed(root) {
+    if (!compiled) compileSelectors();
+    const q = [compiled.shorts, compiled.recs, compiled.ads].filter(Boolean).join(',');
+    if (!q) return 0;
+    try {
+      removed = root.querySelectorAll(q).length;
+    } catch (_) {
+      removed = 0;
+    }
+    return removed;
+  }
+
+  const VERSION = '1.4.0';
   let dbgEl = null;
 
   function ensureDebugPanel() {
@@ -795,8 +685,8 @@
       `path: ${location.pathname}\n` +
       `route: ${route}   html[data-yso-route]=${document.documentElement.getAttribute('data-yso-route')}\n` +
       `search box: ${searchInput ? 'present' : 'MISSING'}   result items: ${results}\n` +
-      `removed total: ${removed}\n` +
-      `last removed: ${recentRemovals.join(', ') || '(none)'}\n` +
+      `hidden by css: ${removed}\n` +
+      `(css-only: nothing is removed from the DOM)\n` +
       `(tap to dismiss)`;
   }
 
@@ -835,82 +725,9 @@
       recs: check(RECOMMENDATION_SELECTORS),
       ads: check(AD_SELECTORS),
       home: check(HOME_SELECTORS),
+      homeChrome: check(HOME_CHROME),
+      alwaysChrome: check(ALWAYS_HIDDEN_CHROME),
     };
-  }
-
-  function sweepNamed(root) {
-    if (!compiled) compileSelectors();
-
-    const queries = [];
-    if (CONFIG.killShorts && compiled.shorts) queries.push(compiled.shorts);
-    if (CONFIG.killRecommendations && compiled.recs) queries.push(compiled.recs);
-    if (CONFIG.killAds && compiled.ads) queries.push(compiled.ads);
-
-    for (const q of queries) {
-      let nodes;
-      try { nodes = root.querySelectorAll(q); } catch (_) { continue; }
-      // Reason is the tag name rather than the selector now that they are
-      // joined — which is actually more useful in the debug panel.
-      for (const n of nodes) suppress(n, n.tagName.toLowerCase());
-    }
-  }
-
-  /**
-   * Remove the home feed outright, not merely hide it.
-   *
-   * CSS hiding leaves the feed live: YouTube's infinite scroller sees empty
-   * space and keeps fetching more pages to fill it, burning data on content
-   * you will never see. Removing the container stops that.
-   *
-   * Route-gated, so this can never touch /feed/subscriptions — which is built
-   * from the same ytd-rich-grid-renderer and is deliberately kept.
-   */
-  function sweepHome(root) {
-    if (!CONFIG.neutralizeHome) return;
-
-    // Re-derive the route from the URL instead of trusting the cached
-    // `disposition`. That cache is only refreshed by the navigation detectors,
-    // and a MutationObserver pass can fire after YouTube has swapped the DOM to
-    // a watch page but before any detector has run — at which point a stale
-    // "neutralize" would remove ytm-item-section-renderer nodes on the WATCH
-    // page. Removal is permanent, so a stale read here does lasting damage.
-    // Reading location.pathname is free and cannot be stale.
-    let route;
-    try { route = classify(location.pathname); } catch (_) { return; }
-    if (route !== 'neutralize') return;
-
-    if (!compiled) compileSelectors();
-    if (!compiled.home) return;
-
-    let nodes;
-    try { nodes = root.querySelectorAll(compiled.home); } catch (_) { return; }
-    for (const n of nodes) {
-      // Never remove a container that holds our own replacement panel.
-      if (n.querySelector?.('.yso-panel')) continue;
-      hardRemove(n, 'home:' + n.tagName.toLowerCase());
-    }
-  }
-
-  function sweepByHref(root) {
-    if (!CONFIG.killShorts) return;
-    let anchors;
-    try {
-      anchors = root.querySelectorAll('a[href*="/shorts/"], a[href^="/shorts"]');
-    } catch (_) { return; }
-
-    const containerSel = ITEM_CONTAINERS.join(',');
-    for (const a of anchors) {
-      let card = null;
-      try { card = a.closest(containerSel); } catch (_) {}
-      if (card && isSafeToRemove(card) && !holdsRealContent(card)) {
-        suppress(card, 'href-sweep');
-      } else {
-        // Unknown structure: make the link inert rather than guessing at an
-        // ancestor. The capture-phase click handler is the other half of this.
-        a.removeAttribute('href');
-        a.style.setProperty('display', 'none', 'important');
-      }
-    }
   }
 
   /* ==========================================================================
@@ -1154,6 +971,9 @@
    */
   function undoAdblockEnforcement() {
     if (!CONFIG.killAds) return;
+    // Debug mode must mutate NOTHING, or "does it still break with debug on?"
+    // is not a valid bisect.
+    if (CONFIG.debug) return;
     const dialog = document.querySelector('ytd-enforcement-message-view-model');
     if (!dialog) return;
 
@@ -1200,14 +1020,17 @@
     if (!root) return;
 
     const before = removed;
-    sweepNamed(root);
-    sweepByHref(root);
-    sweepHome(root);
+    // No DOM sweeping. The injected stylesheet emits the identical selector
+    // strings these sweeps used, so they hid nothing CSS does not — while being
+    // the only source of writes into YouTube-owned nodes. Those writes are what
+    // desynchronise incremental-dom's cursor and abort the re-render on
+    // /results -> /results. Counting is debug-only and touches nothing.
+    if (CONFIG.debug) countSuppressed(root);
     killAutoplay();
     skipVideoAd();
     undoAdblockEnforcement();
 
-    // Same reasoning as sweepHome: derive from the URL, never from the cache.
+    // Derive the route from the URL, never from a cached value.
     let route;
     try { route = classify(location.pathname); } catch (_) { route = 'allow'; }
 
@@ -1300,7 +1123,15 @@
   [
     'yt-navigate-start', 'yt-navigate-finish', 'yt-page-data-updated',
     'yt-page-type-changed', 'state-navigateend', 'state-navigatestart',
-  ].forEach((e) => document.addEventListener(e, onMaybeNavigated, true));
+  ].forEach((e) => {
+    // BOTH targets, deliberately. YouTube's mobile router dispatches every
+    // state-navigate* event on WINDOW, and an event dispatched at window never
+    // reaches a document listener — so the document-only registration this
+    // replaced meant all six listeners were dead on m.youtube.com, leaving the
+    // 750ms poll as the only working detector.
+    window.addEventListener(e, onMaybeNavigated, true);
+    document.addEventListener(e, onMaybeNavigated, true);
+  });
 
   // (b) Back/forward.
   window.addEventListener('popstate', onMaybeNavigated, true);
@@ -1309,11 +1140,20 @@
   // (c) Patch the history API. Running in page context means these are
   // YouTube's own functions, so its router cannot navigate without us seeing it.
   try {
+    // Re-entrancy guard: pushState -> onMaybeNavigated -> evaluate ->
+    // stripMixParams -> history.replaceState lands back in this wrapper,
+    // synchronously, inside YouTube's own router. It terminated before, but
+    // recursing through a third party's router mid-navigation is not something
+    // to leave to luck.
+    let inNavHandler = false;
     for (const m of ['pushState', 'replaceState']) {
       const original = history[m];
       history[m] = function () {
         const r = original.apply(this, arguments);
-        onMaybeNavigated();
+        if (!inNavHandler) {
+          inNavHandler = true;
+          try { onMaybeNavigated(); } finally { inNavHandler = false; }
+        }
         return r;
       };
     }
