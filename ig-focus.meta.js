@@ -9,4 +9,6 @@
 // @run-at       document-start
 // @inject-into  page
 // @grant        none
+// @updateURL   https://raw.githubusercontent.com/bessa75/no_distraction/main/ig-focus.meta.js
+// @downloadURL https://raw.githubusercontent.com/bessa75/no_distraction/main/ig-focus.user.js
 // ==/UserScript==
