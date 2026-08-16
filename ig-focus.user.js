@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      2.2.1
+// @version      2.3.0
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v2.2.1 loaded — context:',
+  console.info('[IG Focus] v2.3.0 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -316,7 +316,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '2.2.1';
+  const VERSION = '2.3.0';
   let dbgEl = null;
 
   /*
@@ -1048,9 +1048,22 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
      * The native nav stays in the DOM, just hidden, so captureUsername() can still read your
      * profile link out of it.
      */
-    document.documentElement.setAttribute('data-igfocus-bar', '1');
+    /*
+     * Hidden inside a CONVERSATION (/direct/t/<id>/), kept on the inbox list.
+     * In a thread the bar sits over the message composer and there is nowhere useful to go from
+     * mid-conversation anyway; the thread's own back arrow returns you to the inbox, where the
+     * bar reappears. The inbox list keeps it, since that was the original reason for building it.
+     */
+    const inThread = /^\/direct\/t\//.test(normalize(location.pathname));
 
     let host = document.getElementById('igfocus-bar');
+    if (inThread) {
+      if (host) { host.remove(); barRoot = null; }
+      document.documentElement.removeAttribute('data-igfocus-bar');
+      return;
+    }
+
+    document.documentElement.setAttribute('data-igfocus-bar', '1');
     if (host) { syncBarHrefs(); return; }
 
     host = document.createElement('div');
