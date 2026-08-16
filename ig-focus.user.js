@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      3.1.0
+// @version      3.1.1
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v3.1.0 loaded — context:',
+  console.info('[IG Focus] v3.1.1 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -215,7 +215,18 @@
   const COMPOSE_WINDOW_MS = 45000;
 
   function composeActive() {
-    return grant.composeUntil && Date.now() < grant.composeUntil;
+    if (grant.composeUntil && Date.now() < grant.composeUntil) return true;
+    /*
+     * Timer-independent hold: while a composer modal is open on "/", stay in compose mode no
+     * matter what the clock says. The iOS photo picker backgrounds Safari and Safari throttles
+     * timers while backgrounded, so a fixed window can and did expire mid-selection — the user
+     * returned with a photo chosen and was immediately redirected away.
+     */
+    try {
+      if (segments(normalize(location.pathname)).length === 0 &&
+          document.querySelector('div[role="dialog"], input[type="file"]')) return true;
+    } catch (_) {}
+    return false;
   }
 
   function enterCompose() {
@@ -351,7 +362,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '3.1.0';
+  const VERSION = '3.1.1';
   let dbgEl = null;
 
   /*
@@ -654,6 +665,37 @@
    * whichever way it resolves, so this can never loop.
    */
   let composeArmed = false;
+  let composerSeenAt = 0;
+
+  /*
+   * Runs every sweep. Refreshes the window while the composer is open, and once it has been
+   * open and then closed, drops out of compose mode — which lets the router take you back to
+   * the inbox on its own, so posting a story ends where you started.
+   */
+  function composeKeepAlive() {
+    if (!composeActive()) { composerSeenAt = 0; return; }
+
+    if (segments(normalize(location.pathname)).length !== 0) {
+      exitCompose();               // navigated off "/": the window must not linger
+      composeArmed = false;
+      composerSeenAt = 0;
+      return;
+    }
+
+    const busy = !!document.querySelector('div[role="dialog"], input[type="file"]');
+    if (busy) {
+      composerSeenAt = Date.now();
+      grant.composeUntil = Date.now() + COMPOSE_WINDOW_MS;   // rolling refresh
+      persistGrant();
+      return;
+    }
+    // Composer was open and is now gone: done, hand back to the router.
+    if (composerSeenAt && Date.now() - composerSeenAt > 3000) {
+      exitCompose();
+      composeArmed = false;
+      composerSeenAt = 0;
+    }
+  }
 
   function armComposeClick() {
     if (composeArmed || !composeActive()) return;
@@ -665,7 +707,9 @@
       if (!composeActive()) return;
       if (openCreateMenu()) {
         toast('Choose "Story"');
-        exitCompose();          // window closes the moment it has served its purpose
+        // Deliberately do NOT exitCompose() here. The composer is a modal rendered ON "/", so
+        // closing the window mid-flow makes the router redirect to the inbox and take the
+        // composer with it — which is exactly what happened after picking a photo.
         return;
       }
       if (++tries > 25) {       // ~5s
@@ -785,6 +829,9 @@ html[data-igfocus="compose"] main section,
 html[data-igfocus="compose"] main [role="feed"],
 html[data-igfocus="compose"] main > div > div > div:nth-child(n+2) { display: none !important; }
 html[data-igfocus="compose"] main { min-height: 0 !important; }
+/* The composer is a dialog — it must survive the stripping above. */
+html[data-igfocus="compose"] div[role="dialog"],
+html[data-igfocus="compose"] div[role="dialog"] * { display: revert !important; }
 
 /* Mobile web nags to install the native app. */
 div[role="dialog"]:has(a[href*="apps.apple.com"]) { display: none !important; }
@@ -1264,10 +1311,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
     injectNavItems();
     captureUsername();
     armComposeClick();
-    if (composeActive() && segments(normalize(location.pathname)).length !== 0) {
-      exitCompose();   // navigated away: the window must not linger
-      composeArmed = false;
-    }
+    composeKeepAlive();
     ensureFallbackBar();
 
     // Reels nav entry, belt and braces alongside the CSS.
