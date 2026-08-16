@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube: Search Only
 // @namespace    swann.youtube-search-only
-// @version      1.0.0
+// @version      1.0.1
 // @description  Removes YouTube Shorts, every recommendation surface, and ads. Videos are reachable only through YouTube's own search.
 // @author       swann
 // @match        *://*.youtube.com/*
@@ -266,11 +266,42 @@
     // channel page and its Shorts shelf, not merely a cosmetic annoyance.
     '.iv-branding',
     '.ytp-button.branding-img-container',
-    // Feed scaffolding.
-    'ytd-rich-grid-renderer',
-    'ytd-rich-section-renderer',
     'ytd-feed-nudge-renderer',
     'ytm-feed-nudge-renderer',
+  ];
+
+  /*
+   * Home-feed containers. These are SEPARATE from RECOMMENDATION_SELECTORS and
+   * only ever applied when the current route is the home/explore feed.
+   *
+   * Two reasons, both learned the hard way:
+   *
+   * 1. ytd-rich-grid-renderer is ALSO what /feed/subscriptions is built from.
+   *    Hiding it globally blanks the subscriptions feed, which this design
+   *    deliberately keeps working (it is chronological and self-curated, not an
+   *    algorithmic recommendation).
+   *
+   * 2. The obvious scoping trick — ytm-single-column-browse-results-renderer
+   *    [page-subtype="home"] — DOES NOT WORK. The served mobile element carries
+   *    no attributes at all: it is literally
+   *    <ytm-single-column-browse-results-renderer>, and the string
+   *    "page-subtype" appears nowhere in the mobile home payload. Scoping by
+   *    route instead of by attribute is what actually works, and it works on
+   *    both mobile and desktop.
+   */
+  const HOME_SELECTORS = [
+    'ytm-single-column-browse-results-renderer',
+    'ytd-two-column-browse-results-renderer',
+    'ytd-rich-grid-renderer',
+    'ytd-rich-section-renderer',
+    'ytm-rich-grid-renderer',
+    'ytm-rich-section-renderer',
+    'ytm-item-section-renderer',
+    // topic chip rails at the top of the feed
+    '#chips-wrapper',
+    'ytd-feed-filter-chip-bar-renderer',
+    'ytm-feed-filter-chip-bar-renderer',
+    'yt-chip-cloud-renderer',
   ];
 
   /*
@@ -400,11 +431,14 @@
       ` : ''}
 
       ${CONFIG.neutralizeHome ? `
-      ytd-two-column-browse-results-renderer[page-subtype="home"],
-      ytm-single-column-browse-results-renderer[page-subtype="home"],
-      #chips-wrapper,
-      ytd-feed-filter-chip-bar-renderer,
-      ytm-feed-filter-chip-bar-renderer { display: none !important; }
+      /* Gated on the ROUTE, not on a page-subtype attribute — the mobile
+         browse-results element carries no attributes at all, so an attribute
+         selector matches nothing there. data-yso-route is set by evaluate()
+         at document-start, before first paint. The .yso-panel exemption keeps
+         our own replacement panel visible inside a hidden container. */
+      html[data-yso-route="neutralize"] :is(${HOME_SELECTORS.join(',')}):not(:has(.yso-panel)) {
+        display: none !important;
+      }
       ` : ''}
 
       /* The replacement search panel. */
@@ -516,6 +550,13 @@
       return;
     }
     if (disposition === 'redirect') { redirectAway(); return; }
+
+    // Drives the route-gated CSS above. Must be set before first paint, and
+    // re-set on every SPA navigation since the document is never reloaded.
+    try {
+      document.documentElement.setAttribute('data-yso-route', disposition);
+    } catch (_) {}
+
     stripMixParams();
   }
 
@@ -574,6 +615,29 @@
         let nodes;
         try { nodes = root.querySelectorAll(sel); } catch (_) { continue; }
         for (const n of nodes) remove(n, sel);
+      }
+    }
+  }
+
+  /**
+   * Remove the home feed outright, not merely hide it.
+   *
+   * CSS hiding leaves the feed live: YouTube's infinite scroller sees empty
+   * space and keeps fetching more pages to fill it, burning data on content
+   * you will never see. Removing the container stops that.
+   *
+   * Route-gated, so this can never touch /feed/subscriptions — which is built
+   * from the same ytd-rich-grid-renderer and is deliberately kept.
+   */
+  function sweepHome(root) {
+    if (!CONFIG.neutralizeHome || disposition !== 'neutralize') return;
+    for (const sel of HOME_SELECTORS) {
+      let nodes;
+      try { nodes = root.querySelectorAll(sel); } catch (_) { continue; }
+      for (const n of nodes) {
+        // Never remove a container that holds our own replacement panel.
+        if (n.querySelector?.('.yso-panel')) continue;
+        remove(n, 'home:' + sel);
       }
     }
   }
@@ -871,6 +935,7 @@
     const before = removed;
     sweepNamed(root);
     sweepByHref(root);
+    sweepHome(root);
     killAutoplay();
     skipVideoAd();
     undoAdblockEnforcement();
