@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      1.6.0
+// @version      1.7.0
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v1.6.0 loaded — context:',
+  console.info('[IG Focus] v1.7.0 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -316,7 +316,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '1.6.0';
+  const VERSION = '1.7.0';
   let dbgEl = null;
 
   function updateDebug() {
@@ -337,7 +337,8 @@
         'scrollLock: ' + (scrollLocked ? 'ON' : 'off') +
         '  snapKilled: ' + snapLocked +
         '  backHidden: ' + backHidden +
-        '  nav: ' + (document.querySelector('[data-igfocus-nav="1"]') ? 'tagged' : 'not found');
+        '  nav: ' + (document.querySelector('[data-igfocus-nav="1"]') ? 'tagged' : 'NOT FOUND') + '\n' +
+        'injected: ' + document.querySelectorAll('[data-igf-item]').length + '/2';
     } catch (e) {
       dbgEl.textContent = 'v' + VERSION + '\ndebug unavailable: ' + e;
     }
@@ -609,7 +610,8 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
    * Messages — which would be far worse than leaving a Reels icon visible.
    */
   // Nav destinations that must survive no matter what. Search is /explore/ on mobile.
-  const PROTECTED_NAV = 'a[href="/explore/"], a[href^="/direct"], a[href^="/explore/search"]';
+  const PROTECTED_NAV = 'a[href="/explore/"], a[href^="/direct"], a[href^="/explore/search"], ' +
+                        'a[href="/notifications/"], a[href="/create/story/"]';
 
   function hideNavItemFor(anchor) {
     let el = anchor;
@@ -696,10 +698,70 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
     });
   }
 
+  /*
+   * Put Notifications and "post a story" back into the bottom bar, in the slots Home and Reels
+   * vacated.
+   *
+   * These are built by CLONING an existing nav cell rather than constructing one. Instagram's
+   * styling lives entirely in hashed class names that rotate, so anything hand-built would look
+   * subtly wrong and would drift. A clone inherits the exact classes, sizing and touch targets,
+   * then only the href and the icon are swapped. cloneNode does not copy event listeners, and
+   * an <a href> navigates on its own, so nothing is inherited that shouldn't be.
+   */
+  const INJECT = [
+    { key: 'notifications', href: '/notifications/', label: 'Notifications',
+      path: 'M16.792 3.904A4.989 4.989 0 0 1 21.5 9.122c0 3.072-2.652 4.959-5.197 7.222-2.512 2.243-3.865 3.469-4.303 3.752-.477-.309-2.143-1.823-4.303-3.752C5.152 14.081 2.5 12.194 2.5 9.122a4.989 4.989 0 0 1 4.708-5.218 4.21 4.21 0 0 1 3.675 1.941c.84 1.175.98 1.763 1.12 1.763s.278-.588 1.11-1.766a4.17 4.17 0 0 1 3.679-1.938m0-2a6.04 6.04 0 0 0-4.797 2.127 6.052 6.052 0 0 0-4.787-2.127A6.985 6.985 0 0 0 .5 9.122c0 3.61 2.55 5.827 5.015 7.97.283.246.569.494.853.747l1.027.918a44.998 44.998 0 0 0 3.518 3.018 2 2 0 0 0 2.174 0 45.263 45.263 0 0 0 3.626-3.115l.922-.824c.293-.26.59-.519.885-.774 2.334-2.025 4.98-4.32 4.98-7.94a6.985 6.985 0 0 0-6.708-7.218Z' },
+    { key: 'story', href: '/create/story/', label: 'Post a story',
+      path: 'M2 12h20M12 2v20' },
+  ];
+
+  function injectNavItems() {
+    const container = document.querySelector('[data-igfocus-nav="1"]');
+    if (!container) return;
+
+    // A surviving, allowed cell to use as the style donor.
+    const donorLink = container.querySelector('a[href^="/direct"]');
+    if (!donorLink) return;
+
+    // The donor cell is the direct child of the container that holds that link.
+    let donorCell = donorLink;
+    while (donorCell.parentElement && donorCell.parentElement !== container) {
+      donorCell = donorCell.parentElement;
+    }
+    if (donorCell.parentElement !== container) return;
+
+    for (const spec of INJECT) {
+      if (container.querySelector('[data-igf-item="' + spec.key + '"]')) continue;
+
+      const cell = donorCell.cloneNode(true);
+      cell.setAttribute('data-igf-item', spec.key);
+      cell.style.removeProperty('display');
+
+      const link = cell.matches('a') ? cell : cell.querySelector('a');
+      if (!link) continue;
+      link.setAttribute('href', spec.href);
+      link.setAttribute('aria-label', spec.label);
+      link.removeAttribute('aria-current');
+
+      const svg = cell.querySelector('svg');
+      if (svg) {
+        svg.setAttribute('viewBox', '0 0 24 24');
+        svg.setAttribute('aria-label', spec.label);
+        svg.innerHTML = '<path d="' + spec.path + '" fill="none" stroke="currentColor" ' +
+                        'stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>';
+      }
+      // Drop any unread-count badge or image cloned from the donor.
+      cell.querySelectorAll('img').forEach((n) => n.remove());
+
+      container.appendChild(cell);
+    }
+  }
+
   function sweep() {
     tagNavContainer();
     hideBackControls();
     lockSnapScrollers();
+    injectNavItems();
 
     // Reels nav entry, belt and braces alongside the CSS.
     document.querySelectorAll('a[href="/reels/"]').forEach((a) => {
