@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      1.7.0
+// @version      1.8.0
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v1.7.0 loaded — context:',
+  console.info('[IG Focus] v1.8.0 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -58,6 +58,7 @@
     hideNotifications: false,  // reachable by default; toggle in the panel to hide
     hideMoreMenu: false,       // keep it — settings/logout live behind it
     allowExploreSearch: true,  // the search results page lives under /explore/search/
+    username: '',              // learned from the native nav; used for the Profile button
     rewriteReelToPost: false,  // UNVERIFIED: /p/<code>/ may render a reel without the infinite feed. Test before enabling.
   };
 
@@ -316,7 +317,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '1.7.0';
+  const VERSION = '1.8.0';
   let dbgEl = null;
 
   function updateDebug() {
@@ -338,7 +339,9 @@
         '  snapKilled: ' + snapLocked +
         '  backHidden: ' + backHidden +
         '  nav: ' + (document.querySelector('[data-igfocus-nav="1"]') ? 'tagged' : 'NOT FOUND') + '\n' +
-        'injected: ' + document.querySelectorAll('[data-igf-item]').length + '/2';
+        'injected: ' + document.querySelectorAll('[data-igf-item]').length + '/2' +
+        '  bar: ' + (document.getElementById('igfocus-bar') ? 'shown' : 'hidden') +
+        '  user: ' + (settings.username || 'unknown');
     } catch (e) {
       dbgEl.textContent = 'v' + VERSION + '\ndebug unavailable: ' + e;
     }
@@ -568,6 +571,9 @@ html[data-igfocus="reel"] button[aria-label="Suivant"],
 html[data-igfocus="reel"] button[aria-label="Go back"],
 html[data-igfocus="reel"] button[aria-label="Précédent"] { display: none !important; }
 
+/* Keep content clear of the replacement bar we inject when Instagram hides its own. */
+html[data-igfocus-bar="1"] body { padding-bottom: 62px !important; }
+
 /* Mobile web nags to install the native app. */
 div[role="dialog"]:has(a[href*="apps.apple.com"]) { display: none !important; }
 `;
@@ -757,11 +763,108 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
     }
   }
 
+  /*
+   * Instagram hides its bottom bar completely inside the inbox and inside threads, which is
+   * where this tool is used most — so there is no native nav to clone there, and no way to
+   * reach search, notifications, your profile or the composer without going somewhere else
+   * first. This builds a replacement bar and shows it ONLY when the native one is absent.
+   *
+   * Lives in a shadow root so Instagram's stylesheet cannot reach it and our own aggressive
+   * hiding rules cannot accidentally match it.
+   */
+  const BAR_ITEMS = [
+    { key: 'search', href: '/explore/', label: 'Search',
+      d: 'M10.5 3a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15Zm10 18-5.2-5.2' },
+    { key: 'notifications', href: '/notifications/', label: 'Notifications',
+      d: 'M12 21s-7.5-4.35-7.5-9.75A4.25 4.25 0 0 1 12 8.4a4.25 4.25 0 0 1 7.5 2.85C19.5 16.65 12 21 12 21Z' },
+    { key: 'story', href: '/create/story/', label: 'Post a story',
+      d: 'M12 4v16M4 12h16' },
+    { key: 'profile', href: null, label: 'Profile',
+      d: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm0 2c-4 0-7 2.2-7 5v1h14v-1c0-2.8-3-5-7-5Z' },
+  ];
+
+  /*
+   * Your own profile URL needs your username, and there is no stable route to "me" on web.
+   * So capture it opportunistically: whenever the NATIVE nav is on screen it contains exactly
+   * one single-segment profile link, and that is you. Persist it, and fall back to
+   * /accounts/edit/ (which is allowed, and shows your username) until we have seen it.
+   */
+  function captureUsername() {
+    if (settings.username) return;
+    const nav = document.querySelector('[data-igfocus-nav="1"]');
+    if (!nav) return;
+    for (const a of nav.querySelectorAll('a[href^="/"]')) {
+      const segs = (a.getAttribute('href') || '').split('/').filter(Boolean);
+      if (segs.length === 1 && USERNAME_RE.test(segs[0]) && !RESERVED.has(segs[0].toLowerCase())) {
+        settings.username = segs[0];
+        saveSettings(settings);
+        return;
+      }
+    }
+  }
+
+  let barRoot = null;
+
+  function ensureFallbackBar() {
+    const nav = document.querySelector('[data-igfocus-nav="1"]');
+    // offsetParent is null when an element or an ancestor is display:none.
+    const nativeVisible = !!(nav && nav.offsetParent !== null);
+
+    let host = document.getElementById('igfocus-bar');
+    if (nativeVisible) {
+      if (host) { host.remove(); barRoot = null; }
+      document.documentElement.removeAttribute('data-igfocus-bar');
+      return;
+    }
+    document.documentElement.setAttribute('data-igfocus-bar', '1');
+    if (host) { syncBarHrefs(); return; }
+
+    host = document.createElement('div');
+    host.id = 'igfocus-bar';
+    document.body.appendChild(host);
+    barRoot = host.attachShadow({ mode: 'open' });
+
+    const items = BAR_ITEMS.map((it) =>
+      '<a part="item" data-k="' + it.key + '" href="#" aria-label="' + it.label + '">' +
+      '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="' + it.d + '" fill="none" ' +
+      'stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
+      '</svg></a>').join('');
+
+    barRoot.innerHTML =
+      '<style>' +
+      ':host{all:initial;}' +
+      '.bar{position:fixed;left:0;right:0;bottom:0;z-index:2147483000;' +
+      'display:flex;justify-content:space-evenly;align-items:center;' +
+      'background:#000;border-top:1px solid #262626;' +
+      'padding:8px 0 calc(8px + env(safe-area-inset-bottom));}' +
+      'a{display:flex;align-items:center;justify-content:center;' +
+      'width:56px;height:44px;color:#fff;text-decoration:none;-webkit-tap-highlight-color:transparent;}' +
+      'a:active{opacity:.5;}' +
+      'svg{width:24px;height:24px;}' +
+      '</style><nav class="bar">' + items + '</nav>';
+
+    syncBarHrefs();
+  }
+
+  function syncBarHrefs() {
+    if (!barRoot) return;
+    for (const it of BAR_ITEMS) {
+      const a = barRoot.querySelector('[data-k="' + it.key + '"]');
+      if (!a) continue;
+      const href = it.key === 'profile'
+        ? (settings.username ? '/' + settings.username + '/' : '/accounts/edit/')
+        : it.href;
+      a.setAttribute('href', href);
+    }
+  }
+
   function sweep() {
     tagNavContainer();
     hideBackControls();
     lockSnapScrollers();
     injectNavItems();
+    captureUsername();
+    ensureFallbackBar();
 
     // Reels nav entry, belt and braces alongside the CSS.
     document.querySelectorAll('a[href="/reels/"]').forEach((a) => {
