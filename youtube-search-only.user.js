@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube: Search Only
 // @namespace    swann.youtube-search-only
-// @version      1.1.2
+// @version      1.2.0
 // @description  Removes YouTube Shorts, every recommendation surface, and ads. Videos are reachable only through YouTube's own search.
 // @author       swann
 // @match        *://*.youtube.com/*
@@ -644,8 +644,68 @@
   let passes = 0;
   const recentRemovals = [];
 
-  function remove(node, why) {
+  /*
+   * Subtrees that must never be touched, at any depth.
+   *
+   * PROTECTED only stops us removing a node that IS or CONTAINS one of these.
+   * It does nothing for a node INSIDE one — and the search box lives inside the
+   * header, so a selector that happened to match a header descendant could
+   * quietly break search with PROTECTED none the wiser.
+   */
+  const GUARDED_ANCESTORS = [
+    'ytm-header', 'ytm-mobile-topbar-renderer', '#header-bar',
+    'ytd-masthead', '#masthead-container',
+    'ytm-searchbox', 'ytd-searchbox', 'ytm-search-box-renderer',
+  ].join(',');
+
+  function insideGuardedSubtree(node) {
+    try {
+      return !!node.closest?.(GUARDED_ANCESTORS);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /**
+   * Hide a node. Deliberately HIDE, not remove — see the note on hardRemove().
+   */
+  function suppress(node, why) {
     if (!isSafeToRemove(node)) return;
+    if (insideGuardedSubtree(node)) return;
+    // Idempotent: passes run repeatedly, and re-styling the same nodes every
+    // time is wasted work on a phone.
+    if (node.dataset && node.dataset.ysoHidden) return;
+
+    if (CONFIG.debug) {
+      node.setAttribute('data-yso-would-remove', why);
+      return;
+    }
+    try { node.dataset.ysoHidden = '1'; } catch (_) {}
+    node.style.setProperty('display', 'none', 'important');
+    removed++;
+    recentRemovals.unshift(why);
+    if (recentRemovals.length > 6) recentRemovals.pop();
+  }
+
+  /**
+   * Actually detach a node.
+   *
+   * ONLY used for the home feed container, and that restriction is the fix for
+   * "re-searching from the results page does nothing".
+   *
+   * YouTube's results list is framework-managed: on a new search it reconciles
+   * that same list against fresh data. If we have detached children it still
+   * holds references to, the update dies and the page appears frozen. Home is
+   * different — we discard the whole container once and YouTube never
+   * re-renders it in place, so removal there is safe and worth it (it stops the
+   * infinite scroller fetching pages you will never see).
+   *
+   * Everywhere else, hiding achieves the same visible result with none of the
+   * risk. This is also why cosmetic filter engines only ever hide.
+   */
+  function hardRemove(node, why) {
+    if (!isSafeToRemove(node)) return;
+    if (insideGuardedSubtree(node)) return;
     if (CONFIG.debug) {
       node.setAttribute('data-yso-would-remove', why);
       return;
@@ -665,7 +725,7 @@
    * On-screen diagnostics (CONFIG.debug only)
    * ======================================================================== */
 
-  const VERSION = '1.1.2';
+  const VERSION = '1.2.0';
   let dbgEl = null;
 
   function ensureDebugPanel() {
@@ -758,7 +818,7 @@
       try { nodes = root.querySelectorAll(q); } catch (_) { continue; }
       // Reason is the tag name rather than the selector now that they are
       // joined — which is actually more useful in the debug panel.
-      for (const n of nodes) remove(n, n.tagName.toLowerCase());
+      for (const n of nodes) suppress(n, n.tagName.toLowerCase());
     }
   }
 
@@ -794,7 +854,7 @@
     for (const n of nodes) {
       // Never remove a container that holds our own replacement panel.
       if (n.querySelector?.('.yso-panel')) continue;
-      remove(n, 'home:' + n.tagName.toLowerCase());
+      hardRemove(n, 'home:' + n.tagName.toLowerCase());
     }
   }
 
@@ -810,7 +870,7 @@
       let card = null;
       try { card = a.closest(containerSel); } catch (_) {}
       if (card && isSafeToRemove(card) && !holdsRealContent(card)) {
-        remove(card, 'href-sweep');
+        suppress(card, 'href-sweep');
       } else {
         // Unknown structure: make the link inert rather than guessing at an
         // ancestor. The capture-phase click handler is the other half of this.
