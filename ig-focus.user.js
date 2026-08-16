@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      1.1.0
+// @version      1.2.0
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v1.1.0 loaded — context:',
+  console.info('[IG Focus] v1.2.0 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -125,12 +125,15 @@
     // Login/logout/2FA must keep working or you can get locked out.
     if (head === 'accounts') return { verdict: 'allow', why: 'account settings' };
 
-    // Search results live UNDER /explore/, so this must be tested before /explore/ is denied.
+    /*
+     * /explore/ is ALLOWED, which looks wrong but isn't. On mobile the search button is the
+     * Explore anchor (verified in Instagram's bundle), so search is unreachable if this route
+     * is blocked. The discovery grid is stripped cosmetically instead — see the CSS scoped to
+     * html[data-igfocus="search"] — leaving the search field and account results.
+     */
     if (head === 'explore') {
-      if (seg[1] === 'search' && settings.allowExploreSearch) {
-        return { verdict: 'allow', why: 'search results' };
-      }
-      return { verdict: 'deny', why: 'explore grid' };
+      if (settings.allowExploreSearch) return { verdict: 'allow', why: 'search (grid stripped)' };
+      return { verdict: 'deny', why: 'explore disabled in settings' };
     }
 
     // The reels feed tab. Note: plural. Distinct from /reel/<code>/ below.
@@ -371,10 +374,38 @@ li:has(> a[href="/reels/"]),
 li:has(> div > a[href="/reels/"]),
 div[role="tablist"] > div:has(> a[href="/reels/"]) { display: none !important; }
 
-/* Home and Explore entries. */
+/* Home entry. */
 nav a[href="/"], div[role="tablist"] a[href="/"] { display: none !important; }
-a[href="/explore/"] { display: none !important; }
-li:has(> a[href="/explore/"]), li:has(> div > a[href="/explore/"]) { display: none !important; }
+
+/* DO NOT hide a[href="/explore/"].
+   Verified from Instagram's own bundle (PolarisExploreNavItem / PolarisSearchNavItem):
+   the desktop Search item has NO href at all, and on MOBILE the Search slot IS the Explore
+   anchor — it keeps the Explore label and compass icon but is the only way into search.
+   Hiding this selector deletes the search button on a phone. The route is allowed instead,
+   and the explore GRID is stripped below, which leaves the search field intact. */
+
+/* Explore/search page: remove the discovery grid, keep the search field and people results.
+   Tiles are media permalinks; account results are /<username>/ links and stay visible. */
+html[data-igfocus="search"] main a[href*="/p/"],
+html[data-igfocus="search"] main a[href*="/reel/"],
+html[data-igfocus="search"] main a[href*="/reels/"] { display: none !important; }
+
+/* Hiding a flex child leaves a hole in the bottom bar. Re-flow so the remaining items space
+   themselves evenly and the bar looks native rather than gap-toothed. */
+@media (max-width: 768px) {
+  [data-igfocus-nav="1"] { display: flex !important; justify-content: space-evenly !important; }
+}
+
+/* Back arrow in the top-left header. It points at the feed, which is blocked, so it is a dead
+   control that makes this feel like a patch. Locale-bound labels (EN/FR) plus the button
+   wrapper. Not load-bearing — if Instagram renames it, a stray arrow reappears, nothing more. */
+svg[aria-label="Back"], svg[aria-label="Retour"],
+button:has(> div > svg[aria-label="Back"]),
+button:has(> div > svg[aria-label="Retour"]),
+div[role="button"]:has(> svg[aria-label="Back"]),
+div[role="button"]:has(> svg[aria-label="Retour"]),
+a:has(> svg[aria-label="Back"]),
+a:has(> svg[aria-label="Retour"]) { display: none !important; }
 
 /* Reel tiles inside a profile grid. Scoped to profile pages via the data attribute so this
    never touches a reel a friend sent you inside a DM thread. Post tiles (/p/) are untouched,
@@ -432,6 +463,9 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
    * check a depth change in Instagram's markup could hide the entire nav — including
    * Messages — which would be far worse than leaving a Reels icon visible.
    */
+  // Nav destinations that must survive no matter what. Search is /explore/ on mobile.
+  const PROTECTED_NAV = 'a[href="/explore/"], a[href^="/direct"], a[href^="/explore/search"]';
+
   function hideNavItemFor(anchor) {
     let el = anchor;
     for (let i = 0; i < 4; i++) {
@@ -440,14 +474,44 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
       if (parent === document.body) break;
       const tag = parent.tagName;
       if (tag === 'NAV' || parent.getAttribute('role') === 'navigation') break;
+      // Two independent stop conditions. Either alone should suffice; both are cheap, and
+      // getting this wrong once already cost the user their search button.
       if (parent.querySelectorAll('a[href]').length > 1) break; // would swallow a sibling item
+      if (parent.querySelector(PROTECTED_NAV)) break;           // would swallow search/messages
       el = parent;
     }
+    // Final guard: never hide a subtree that still contains a protected destination.
+    if (el !== anchor && el.querySelector(PROTECTED_NAV)) el = anchor;
     el.style.setProperty('display', 'none', 'important');
+  }
+
+  /*
+   * Tag the nav container so the re-flow CSS can reach it without class names. Found via the
+   * Messages link, which is the one nav item that is always present AND always allowed —
+   * anchoring on Reels would fail once Reels is hidden, and on Home once Home is hidden.
+   */
+  function tagNavContainer() {
+    const anchor = document.querySelector('a[href^="/direct"]');
+    if (!anchor) return;
+    let container = anchor.closest('nav, [role="navigation"]');
+    if (!container) {
+      // Fall back to the nearest ancestor holding two or more distinct nav destinations.
+      let el = anchor.parentElement;
+      for (let i = 0; i < 6 && el; i++) {
+        if (el.querySelectorAll('a[href="/"], a[href="/explore/"], a[href="/reels/"]').length >= 2) {
+          container = el;
+          break;
+        }
+        el = el.parentElement;
+      }
+    }
+    if (container) container.setAttribute('data-igfocus-nav', '1');
   }
 
   function sweep() {
     if (bypassActive()) return;
+
+    tagNavContainer();
 
     // Reels nav entry, belt and braces alongside the CSS.
     document.querySelectorAll('a[href="/reels/"]').forEach((a) => {
