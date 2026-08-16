@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      3.0.0
+// @version      3.0.1
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v3.0.0 loaded — context:',
+  console.info('[IG Focus] v3.0.1 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -317,7 +317,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '3.0.0';
+  const VERSION = '3.0.1';
   let dbgEl = null;
 
   /*
@@ -325,6 +325,35 @@
    * it is not being found. Rather than guess at more names, list the short aria-labels that
    * actually exist on the page so the real one can be read straight off the phone.
    */
+  /*
+   * List the controls in the TOP strip of the viewport, by accessible name or svg <title>, and
+   * flag any that our own CSS has hidden. This is aimed squarely at the "+" create button:
+   * either it is up there under a name I have not guessed, or it is not rendered on this page,
+   * or we are hiding it ourselves — and those need different fixes.
+   */
+  function topControls() {
+    try {
+      const vh = window.innerHeight || 0;
+      const out = [];
+      const seen = new Set();
+      const sel = 'a, button, [role="button"], [role="link"], div[tabindex], svg';
+      for (const el of document.querySelectorAll(sel)) {
+        let r;
+        try { r = el.getBoundingClientRect(); } catch (_) { continue; }
+        if (r.top > vh * 0.18) continue;                       // top strip only
+        const svgTitle = el.tagName.toLowerCase() === 'svg'
+          ? (el.querySelector('title')?.textContent || '').trim() : '';
+        const name = (el.getAttribute('aria-label') || '').trim() || svgTitle;
+        if (!name || name.length > 28 || seen.has(name)) continue;
+        seen.add(name);
+        const hidden = r.width === 0 || r.height === 0;
+        out.push(name + (hidden ? '[HIDDEN]' : ''));
+        if (out.length >= 14) break;
+      }
+      return out.length ? out.join(', ') : '(no named controls up top)';
+    } catch (e) { return '(error)'; }
+  }
+
   function sampleActionLabels() {
     try {
       const seen = new Set();
@@ -359,6 +388,7 @@
         '  bar: ' + (document.getElementById('igfocus-bar') ? 'shown' : 'hidden') +
         '  user: ' + (settings.username || 'unknown') + '\n' +
         'labels: ' + sampleActionLabels() + '\n' +
+        'top: ' + topControls() + '\n' +
         'create: ' + (findCreateControl() ? 'found' : 'NOT FOUND') +
         '  navTagged: ' + document.querySelectorAll('[data-igfocus-nav]').length + '\n' +
         'reel: ' + (reelDiag || 'no scroller seen') +
@@ -892,7 +922,8 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
    * and a synthetic click fired from a timer or observer callback after our own handler has
    * returned would lose it, leaving the picker silently never appearing.
    */
-  const CREATE_NAMES = /^(\+|new post|nouvelle publication|create|créer|creer|new|nouveau|publier|post)$/i;
+  const CREATE_NAMES =
+    /^(\+|new post|nouvelle publication|create|créer|creer|new|nouveau|publier|post|story|add|ajouter|nouvelle|new post or story|publication)$/i;
 
   const CLICKABLE = 'a, button, [role="button"], div[tabindex], [role="link"]';
 
