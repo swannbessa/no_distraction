@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      2.4.0
+// @version      2.5.0
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v2.4.0 loaded — context:',
+  console.info('[IG Focus] v2.5.0 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -316,7 +316,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '2.4.0';
+  const VERSION = '2.5.0';
   let dbgEl = null;
 
   /*
@@ -359,6 +359,8 @@
         '  bar: ' + (document.getElementById('igfocus-bar') ? 'shown' : 'hidden') +
         '  user: ' + (settings.username || 'unknown') + '\n' +
         'labels: ' + sampleActionLabels() + '\n' +
+        'create: ' + (findCreateControl() ? 'found' : 'NOT FOUND') +
+        '  navTagged: ' + document.querySelectorAll('[data-igfocus-nav]').length + '\n' +
         'reel: ' + (reelDiag || 'no scroller seen') +
         '  videos: ' + document.querySelectorAll('video').length;
     } catch (e) {
@@ -833,8 +835,21 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
           if (PRIMARY_PATHS.indexOf(h) !== -1) found.add(h);
         });
         if (found.size >= 2) {
-          el.setAttribute('data-igfocus-nav', '1');
-          return;
+          /*
+           * Only ever tag the BOTTOM bar. The top header also holds two primary destinations
+           * (the heart -> /notifications/ and the DM icon), so it matched this test too — and
+           * since tagged containers get display:none so our toolbar can replace them, we were
+           * hiding the header that contains Instagram's "+" create button. That is almost
+           * certainly why the story control could never be found.
+           */
+          let rect;
+          try { rect = el.getBoundingClientRect(); } catch (_) { rect = null; }
+          const vh = window.innerHeight || 0;
+          const atBottom = !rect || vh === 0 || rect.bottom > vh * 0.65;
+          if (atBottom) {
+            el.setAttribute('data-igfocus-nav', '1');
+            return;
+          }
         }
         el = el.parentElement;
       }
@@ -923,6 +938,49 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
    * nothing that can rot when Instagram reskins.
    */
   const STORY_CAMERA_URL = 'instagram://story-camera/';
+
+  /*
+   * CORRECTION: Instagram mobile web DOES offer story posting. There is a "+" in the top-right
+   * header, next to the heart, opening a menu with Post / Story; the story flow then offers
+   * camera-or-library, editing and posting. (An earlier bundle analysis concluded otherwise —
+   * it was reading logged-OUT bundles, and was simply wrong.)
+   *
+   * So drive the real control. We click ONLY the "+", then stop and let the user tap "Story"
+   * themselves. That is deliberate: opening a file picker requires transient user activation,
+   * and a synthetic click fired from a timer or observer callback after our own handler has
+   * returned would lose it, leaving the picker silently never appearing.
+   */
+  const CREATE_NAMES = /^(\+|new post|nouvelle publication|create|créer|creer|new|nouveau|publier|post)$/i;
+
+  function findCreateControl() {
+    // 1. By accessible name, EN and FR.
+    for (const el of document.querySelectorAll('[aria-label]')) {
+      const n = (el.getAttribute('aria-label') || '').trim();
+      if (n && CREATE_NAMES.test(n)) {
+        return el.closest('a, button, [role="button"], div[tabindex]') || el;
+      }
+    }
+    // 2. Structural fallback: it sits beside the notifications heart in the header. Find the
+    //    heart, walk to its row, and take the sibling control that is not a known link.
+    const heart = document.querySelector('a[href="/notifications/"]');
+    if (heart) {
+      const row = heart.parentElement && heart.parentElement.parentElement;
+      if (row) {
+        for (const cand of row.querySelectorAll('button, [role="button"], div[tabindex]')) {
+          if (cand.closest('a[href]')) continue;      // skip real links
+          if (cand.contains(heart)) continue;
+          return cand;
+        }
+      }
+    }
+    return null;
+  }
+
+  function openCreateMenu() {
+    const el = findCreateControl();
+    if (!el) return false;
+    try { el.click(); return true; } catch (_) { return false; }
+  }
 
   const INJECT = [
     { key: 'notifications', href: '/notifications/', label: 'Notifications',
@@ -1099,14 +1157,24 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
     barRoot.addEventListener('click', (e) => {
       const a = e.target && e.target.closest && e.target.closest('a[data-k="story"]');
       if (!a) return;
+
+      // Prefer Instagram's own "+" menu — it stays on the web app and keeps the picker's user
+      // activation intact, because the next tap ("Story") is yours, not synthetic.
+      if (openCreateMenu()) {
+        e.preventDefault();
+        toast('Choose "Story" in the menu');
+        return;
+      }
+
+      // Not found: fall through to the app deep link. No preventDefault, so the anchor
+      // navigates natively and iOS keeps the activation needed to switch apps.
       let settled = false;
       const cancel = () => { settled = true; };
       addEventListener('pagehide', cancel, { once: true });
       addEventListener('blur', cancel, { once: true });
-      // If we are still here and visible shortly after, the scheme was not handled.
       setTimeout(() => {
         if (settled || document.visibilityState === 'hidden') return;
-        toast('Stories can only be posted from the Instagram app.');
+        toast('Could not find the create button — use the + at the top right.');
       }, 1600);
     });
 
@@ -1267,7 +1335,10 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
     const storyLink = root.querySelector('[data-story-link]');
     if (storyLink) {
       storyLink.setAttribute('href', STORY_CAMERA_URL);
-      storyLink.addEventListener('click', () => sheet.classList.remove('open'));
+      storyLink.addEventListener('click', (e) => {
+        sheet.classList.remove('open');
+        if (openCreateMenu()) { e.preventDefault(); toast('Choose "Story" in the menu'); }
+      });
     }
     dbgEl = root.querySelector('[data-dbg]');
     updateDebug();
