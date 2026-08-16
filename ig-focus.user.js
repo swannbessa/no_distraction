@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      2.5.0
+// @version      2.5.1
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v2.5.0 loaded — context:',
+  console.info('[IG Focus] v2.5.1 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -316,7 +316,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '2.5.0';
+  const VERSION = '2.5.1';
   let dbgEl = null;
 
   /*
@@ -937,7 +937,6 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
    * PolarisLinkBuilder.buildIOSStoryCameraLink(). No DOM, no aria-labels, no locale table —
    * nothing that can rot when Instagram reskins.
    */
-  const STORY_CAMERA_URL = 'instagram://story-camera/';
 
   /*
    * CORRECTION: Instagram mobile web DOES offer story posting. There is a "+" in the top-right
@@ -952,12 +951,27 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
    */
   const CREATE_NAMES = /^(\+|new post|nouvelle publication|create|créer|creer|new|nouveau|publier|post)$/i;
 
+  const CLICKABLE = 'a, button, [role="button"], div[tabindex], [role="link"]';
+
   function findCreateControl() {
     // 1. By accessible name, EN and FR.
     for (const el of document.querySelectorAll('[aria-label]')) {
       const n = (el.getAttribute('aria-label') || '').trim();
       if (n && CREATE_NAMES.test(n)) {
-        return el.closest('a, button, [role="button"], div[tabindex]') || el;
+        return el.closest(CLICKABLE) || el;
+      }
+    }
+
+    /*
+     * 2. By the SVG's <title> child. Instagram labels many icons this way rather than with
+     *    aria-label — community filter lists match them with title:has-text(...). Searching only
+     *    aria-label was very likely why this returned null.
+     */
+    for (const t of document.querySelectorAll('svg title')) {
+      const n = (t.textContent || '').trim();
+      if (n && CREATE_NAMES.test(n)) {
+        const svg = t.closest('svg');
+        return (svg && svg.closest(CLICKABLE)) || svg;
       }
     }
     // 2. Structural fallback: it sits beside the notifications heart in the header. Find the
@@ -985,7 +999,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
   const INJECT = [
     { key: 'notifications', href: '/notifications/', label: 'Notifications',
       path: 'M16.792 3.904A4.989 4.989 0 0 1 21.5 9.122c0 3.072-2.652 4.959-5.197 7.222-2.512 2.243-3.865 3.469-4.303 3.752-.477-.309-2.143-1.823-4.303-3.752C5.152 14.081 2.5 12.194 2.5 9.122a4.989 4.989 0 0 1 4.708-5.218 4.21 4.21 0 0 1 3.675 1.941c.84 1.175.98 1.763 1.12 1.763s.278-.588 1.11-1.766a4.17 4.17 0 0 1 3.679-1.938m0-2a6.04 6.04 0 0 0-4.797 2.127 6.052 6.052 0 0 0-4.787-2.127A6.985 6.985 0 0 0 .5 9.122c0 3.61 2.55 5.827 5.015 7.97.283.246.569.494.853.747l1.027.918a44.998 44.998 0 0 0 3.518 3.018 2 2 0 0 0 2.174 0 45.263 45.263 0 0 0 3.626-3.115l.922-.824c.293-.26.59-.519.885-.774 2.334-2.025 4.98-4.32 4.98-7.94a6.985 6.985 0 0 0-6.708-7.218Z' },
-    { key: 'story', href: STORY_CAMERA_URL, label: 'Story camera',
+    { key: 'story', href: '#', label: 'Post a story',
       path: 'M2 12h20M12 2v20' },
   ];
 
@@ -1047,7 +1061,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
       d: 'M10.5 3a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15Zm10 18-5.2-5.2' },
     { key: 'notifications', href: '/notifications/', label: 'Notifications',
       d: 'M12 21s-7.5-4.35-7.5-9.75A4.25 4.25 0 0 1 12 8.4a4.25 4.25 0 0 1 7.5 2.85C19.5 16.65 12 21 12 21Z' },
-    { key: 'story', href: STORY_CAMERA_URL, label: 'Story camera', external: true,
+    { key: 'story', href: '#', label: 'Post a story',
       d: 'M12 4v16M4 12h16' },
     { key: 'profile', href: null, label: 'Profile',
       d: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm0 2c-4 0-7 2.2-7 5v1h14v-1c0-2.8-3-5-7-5Z' },
@@ -1158,24 +1172,18 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
       const a = e.target && e.target.closest && e.target.closest('a[data-k="story"]');
       if (!a) return;
 
-      // Prefer Instagram's own "+" menu — it stays on the web app and keeps the picker's user
-      // activation intact, because the next tap ("Story") is yours, not synthetic.
+      /*
+       * ALWAYS preventDefault. The previous version fell back to the instagram:// scheme when
+       * the control was not found, and an unhandled scheme makes Safari show a hard
+       * "cannot open the page" error — strictly worse than doing nothing. Never navigate
+       * anywhere we have not verified.
+       */
+      e.preventDefault();
       if (openCreateMenu()) {
-        e.preventDefault();
         toast('Choose "Story" in the menu');
-        return;
+      } else {
+        toast('Use the + at the top right of the screen');
       }
-
-      // Not found: fall through to the app deep link. No preventDefault, so the anchor
-      // navigates natively and iOS keeps the activation needed to switch apps.
-      let settled = false;
-      const cancel = () => { settled = true; };
-      addEventListener('pagehide', cancel, { once: true });
-      addEventListener('blur', cancel, { once: true });
-      setTimeout(() => {
-        if (settled || document.visibilityState === 'hidden') return;
-        toast('Could not find the create button — use the + at the top right.');
-      }, 1600);
     });
 
     syncBarHrefs();
@@ -1334,10 +1342,12 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
     const sheet = root.querySelector('.sheet');
     const storyLink = root.querySelector('[data-story-link]');
     if (storyLink) {
-      storyLink.setAttribute('href', STORY_CAMERA_URL);
+      storyLink.setAttribute('href', '#');
       storyLink.addEventListener('click', (e) => {
+        e.preventDefault();
         sheet.classList.remove('open');
-        if (openCreateMenu()) { e.preventDefault(); toast('Choose "Story" in the menu'); }
+        toast(openCreateMenu() ? 'Choose "Story" in the menu'
+                               : 'Use the + at the top right of the screen');
       });
     }
     dbgEl = root.querySelector('[data-dbg]');
