@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      3.0.1
+// @version      3.1.0
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v3.0.1 loaded — context:',
+  console.info('[IG Focus] v3.1.0 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -112,8 +112,12 @@
   function classify(pathname) {
     const seg = segments(pathname);
 
-    // Home feed.
-    if (seg.length === 0) return { verdict: 'deny', why: 'home feed' };
+    // Home feed. Allowed ONLY inside the compose window, with its content stripped.
+    if (seg.length === 0) {
+      return composeActive()
+        ? { verdict: 'allow', why: 'compose mode (feed stripped)' }
+        : { verdict: 'deny', why: 'home feed' };
+    }
 
     const head = seg[0];
 
@@ -188,12 +192,42 @@
   // Gating state — survives reloads via sessionStorage
   // ─────────────────────────────────────────────────────────────────────────
 
-  let grant = { reelCode: null, storyUser: null, storyOrigin: null, lastPath: null };
+  let grant = { reelCode: null, storyUser: null, storyOrigin: null, lastPath: null,
+                composeUntil: 0 };
 
   try {
     const raw = sessionStorage.getItem(SS_GRANT);
     if (raw) grant = { ...grant, ...JSON.parse(raw) };
   } catch (_) {}
+
+  /*
+   * COMPOSE MODE.
+   *
+   * Instagram's "+" create button lives only in the HOME-FEED header — the inbox header has
+   * just your username and the compose-message icon, and that is why the create control could
+   * never be found from the inbox. The + is on the one page this tool exists to block.
+   *
+   * So borrow the fix that rescued search: allow the route, strip the content. For a short
+   * window after you tap the toolbar +, "/" is permitted but every feed post, story tray and
+   * suggestion rail is hidden, leaving the header — and its + — and nothing to scroll.
+   * The window is short and one-shot so it cannot become a back door to the feed.
+   */
+  const COMPOSE_WINDOW_MS = 45000;
+
+  function composeActive() {
+    return grant.composeUntil && Date.now() < grant.composeUntil;
+  }
+
+  function enterCompose() {
+    grant.composeUntil = Date.now() + COMPOSE_WINDOW_MS;
+    persistGrant();
+  }
+
+  function exitCompose() {
+    if (!grant.composeUntil) return;
+    grant.composeUntil = 0;
+    persistGrant();
+  }
 
   function persistGrant() {
     try { sessionStorage.setItem(SS_GRANT, JSON.stringify(grant)); } catch (_) {}
@@ -317,7 +351,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '3.0.1';
+  const VERSION = '3.1.0';
   let dbgEl = null;
 
   /*
@@ -390,6 +424,7 @@
         'labels: ' + sampleActionLabels() + '\n' +
         'top: ' + topControls() + '\n' +
         'create: ' + (findCreateControl() ? 'found' : 'NOT FOUND') +
+        '  compose: ' + (composeActive() ? 'ON' : 'off') +
         '  navTagged: ' + document.querySelectorAll('[data-igfocus-nav]').length + '\n' +
         'reel: ' + (reelDiag || 'no scroller seen') +
         '  videos: ' + document.querySelectorAll('video').length;
@@ -402,7 +437,8 @@
   function markRoute(path, c) {
     const seg = segments(path);
     let kind = 'other';
-    if (c.verdict === 'reel') kind = 'reel';
+    if (seg.length === 0 && composeActive()) kind = 'compose';
+    else if (c.verdict === 'reel') kind = 'reel';
     else if (c.verdict === 'story') kind = 'story';
     else if (seg[0] === 'direct') kind = 'direct';
     else if (seg[0] === 'p') kind = 'post';
@@ -612,6 +648,36 @@
     return false;
   }
 
+  /*
+   * Once the stripped feed has rendered, click its + so the Post/Story menu is already open.
+   * Polls briefly because the header mounts after first paint. One-shot: the flag is cleared
+   * whichever way it resolves, so this can never loop.
+   */
+  let composeArmed = false;
+
+  function armComposeClick() {
+    if (composeArmed || !composeActive()) return;
+    if (segments(normalize(location.pathname)).length !== 0) return;  // only on "/"
+    composeArmed = true;
+
+    let tries = 0;
+    const tick = () => {
+      if (!composeActive()) return;
+      if (openCreateMenu()) {
+        toast('Choose "Story"');
+        exitCompose();          // window closes the moment it has served its purpose
+        return;
+      }
+      if (++tries > 25) {       // ~5s
+        toast('Could not open the composer');
+        exitCompose();
+        return;
+      }
+      setTimeout(tick, 200);
+    };
+    setTimeout(tick, 400);
+  }
+
   function reelSweep() {
     if (!reelSurfacePresent()) {
       if (contained || reelAnchor) releaseReel();
@@ -711,6 +777,14 @@ html[data-igfocus="reel"] button[aria-label="Précédent"] { display: none !impo
 /* Our bar replaces Instagram's entirely, so hide theirs and keep content clear of ours. */
 html[data-igfocus-bar="1"] [data-igfocus-nav="1"] { display: none !important; }
 html[data-igfocus-bar="1"] body { padding-bottom: 62px !important; }
+
+/* COMPOSE MODE: keep the header (which holds the + create button) and hide everything else.
+   Posts are <article> elements; the stories tray and suggestion rails live in main/section. */
+html[data-igfocus="compose"] main article,
+html[data-igfocus="compose"] main section,
+html[data-igfocus="compose"] main [role="feed"],
+html[data-igfocus="compose"] main > div > div > div:nth-child(n+2) { display: none !important; }
+html[data-igfocus="compose"] main { min-height: 0 !important; }
 
 /* Mobile web nags to install the native app. */
 div[role="dialog"]:has(a[href*="apps.apple.com"]) { display: none !important; }
@@ -1155,9 +1229,17 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
       e.preventDefault();
       if (openCreateMenu()) {
         toast('Choose "Story" in the menu');
-      } else {
-        toast('Use the + at the top right of the screen');
+        return;
       }
+      /*
+       * No create control on this page — it only exists in the home-feed header. Enter compose
+       * mode (which permits "/" briefly with the feed stripped) and go there. On arrival the
+       * boot path clicks the + for us; the user then taps "Story", and because THAT tap is real
+       * the photo picker gets the user activation it requires.
+       */
+      enterCompose();
+      toast('Opening the composer…');
+      location.assign('/');
     });
 
     syncBarHrefs();
@@ -1181,6 +1263,11 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
     reelSweep();
     injectNavItems();
     captureUsername();
+    armComposeClick();
+    if (composeActive() && segments(normalize(location.pathname)).length !== 0) {
+      exitCompose();   // navigated away: the window must not linger
+      composeArmed = false;
+    }
     ensureFallbackBar();
 
     // Reels nav entry, belt and braces alongside the CSS.
@@ -1320,8 +1407,10 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
       storyLink.addEventListener('click', (e) => {
         e.preventDefault();
         sheet.classList.remove('open');
-        toast(openCreateMenu() ? 'Choose "Story" in the menu'
-                               : 'Use the + at the top right of the screen');
+        if (openCreateMenu()) { toast('Choose "Story" in the menu'); return; }
+        enterCompose();
+        toast('Opening the composer…');
+        location.assign('/');
       });
     }
     dbgEl = root.querySelector('[data-dbg]');
