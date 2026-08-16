@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      2.3.0
+// @version      2.4.0
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v2.3.0 loaded — context:',
+  console.info('[IG Focus] v2.4.0 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -316,7 +316,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '2.3.0';
+  const VERSION = '2.4.0';
   let dbgEl = null;
 
   /*
@@ -910,10 +910,24 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
    * then only the href and the icon are swapped. cloneNode does not copy event listeners, and
    * an <a href> navigates on its own, so nothing is inherited that shouldn't be.
    */
+  /*
+   * Stories CANNOT be created from Instagram web. Verified against the live 2026-08 bundles
+   * (17 MB, EN and FR): no configure_to_story endpoint, PolarisCreationMode is only
+   * ["POST","PROFILE_PIC","PROFILE_PIC_POST_UPSELL"], PolarisCreationNavMenu lists Post /
+   * Long-form video / Bulk upload / Live video / Ad / AI and no Story, and /create/story/ is a
+   * vestigial route export with zero client consumers. Requesting the desktop site unlocks the
+   * FEED composer only; installing as a PWA changes nothing.
+   *
+   * So hand off to the app. This is Instagram's OWN deep link, built by
+   * PolarisLinkBuilder.buildIOSStoryCameraLink(). No DOM, no aria-labels, no locale table —
+   * nothing that can rot when Instagram reskins.
+   */
+  const STORY_CAMERA_URL = 'instagram://story-camera/';
+
   const INJECT = [
     { key: 'notifications', href: '/notifications/', label: 'Notifications',
       path: 'M16.792 3.904A4.989 4.989 0 0 1 21.5 9.122c0 3.072-2.652 4.959-5.197 7.222-2.512 2.243-3.865 3.469-4.303 3.752-.477-.309-2.143-1.823-4.303-3.752C5.152 14.081 2.5 12.194 2.5 9.122a4.989 4.989 0 0 1 4.708-5.218 4.21 4.21 0 0 1 3.675 1.941c.84 1.175.98 1.763 1.12 1.763s.278-.588 1.11-1.766a4.17 4.17 0 0 1 3.679-1.938m0-2a6.04 6.04 0 0 0-4.797 2.127 6.052 6.052 0 0 0-4.787-2.127A6.985 6.985 0 0 0 .5 9.122c0 3.61 2.55 5.827 5.015 7.97.283.246.569.494.853.747l1.027.918a44.998 44.998 0 0 0 3.518 3.018 2 2 0 0 0 2.174 0 45.263 45.263 0 0 0 3.626-3.115l.922-.824c.293-.26.59-.519.885-.774 2.334-2.025 4.98-4.32 4.98-7.94a6.985 6.985 0 0 0-6.708-7.218Z' },
-    { key: 'story', href: '#', label: 'Post a story',
+    { key: 'story', href: STORY_CAMERA_URL, label: 'Story camera',
       path: 'M2 12h20M12 2v20' },
   ];
 
@@ -975,7 +989,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
       d: 'M10.5 3a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15Zm10 18-5.2-5.2' },
     { key: 'notifications', href: '/notifications/', label: 'Notifications',
       d: 'M12 21s-7.5-4.35-7.5-9.75A4.25 4.25 0 0 1 12 8.4a4.25 4.25 0 0 1 7.5 2.85C19.5 16.65 12 21 12 21Z' },
-    { key: 'story', href: '/create/select/', label: 'Post a story',
+    { key: 'story', href: STORY_CAMERA_URL, label: 'Story camera', external: true,
       d: 'M12 4v16M4 12h16' },
     { key: 'profile', href: null, label: 'Profile',
       d: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm0 2c-4 0-7 2.2-7 5v1h14v-1c0-2.8-3-5-7-5Z' },
@@ -1013,27 +1027,14 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
    *
    * Names come from Instagram's own PolarisNavigationStrings, EN and FR.
    */
-  const CREATE_NAMES = /^(new post|nouvelle publication|create|créer|creer|post|publier|new|nouveau)$/i;
-
-  function triggerCreate() {
-    for (const el of document.querySelectorAll('[aria-label]')) {
-      const name = (el.getAttribute('aria-label') || '').trim();
-      if (!CREATE_NAMES.test(name)) continue;
-      const clickable = el.closest('a, button, [role="button"], div[tabindex]') || el;
-      try { clickable.click(); return true; } catch (_) { /* try the next candidate */ }
-    }
-    return false;
-  }
-
-  function notifyNoComposer() {
-    console.warn('[IG Focus] no create control found in the DOM');
+  function toast(msg) {
     const t = document.createElement('div');
-    t.textContent = 'Story composer not available on mobile web';
+    t.textContent = msg;
     t.style.cssText = 'position:fixed;left:50%;bottom:84px;transform:translateX(-50%);' +
       'z-index:2147483600;background:#222;color:#fff;padding:10px 14px;border-radius:10px;' +
       'font:14px -apple-system,system-ui,sans-serif;max-width:80vw;text-align:center;';
     document.body.appendChild(t);
-    setTimeout(() => t.remove(), 2600);
+    setTimeout(() => t.remove(), 3200);
   }
 
   let barRoot = null;
@@ -1090,12 +1091,23 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
       'svg{width:24px;height:24px;}' +
       '</style><nav class="bar">' + items + '</nav>';
 
-    // Story opens Instagram's composer modal; everything else is ordinary navigation.
+    /*
+     * Story hands off to the native app. Deliberately NO preventDefault: letting the anchor
+     * navigate natively preserves the user-activation that iOS requires to switch apps.
+     * Assigning location.href from a handler is less reliable.
+     */
     barRoot.addEventListener('click', (e) => {
-      const a = e.target && e.target.closest && e.target.closest('a[data-k]');
-      if (!a || a.dataset.k !== 'story') return;
-      e.preventDefault();
-      if (!triggerCreate()) notifyNoComposer();
+      const a = e.target && e.target.closest && e.target.closest('a[data-k="story"]');
+      if (!a) return;
+      let settled = false;
+      const cancel = () => { settled = true; };
+      addEventListener('pagehide', cancel, { once: true });
+      addEventListener('blur', cancel, { once: true });
+      // If we are still here and visible shortly after, the scheme was not handled.
+      setTimeout(() => {
+        if (settled || document.visibilityState === 'hidden') return;
+        toast('Stories can only be posted from the Instagram app.');
+      }, 1600);
     });
 
     syncBarHrefs();
@@ -1216,9 +1228,11 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
           border-radius: 8px; padding: 8px; width: 160px; font-size: 15px;
         }
         .row { display:flex; gap:10px; margin-top:14px; }
-        button.act {
+        button.act, a.act {
           flex: 1; min-height: 44px; border-radius: 10px; border: 1px solid #333;
           background: #1a1a1a; color: #f2f2f2; font-size: 15px;
+          display: flex; align-items: center; justify-content: center;
+          text-decoration: none; -webkit-tap-highlight-color: transparent;
         }
         .note { color:#888; font-size:12px; margin-top:10px; }
         .dbg {
@@ -1237,7 +1251,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
         <label>Reels open as posts <input type="checkbox" data-k="rewriteReelToPost"></label>
         <label>Landing route <input type="text" data-k="fallback"></label>
         <div class="row">
-          <button class="act" data-a="story">Post a story</button>
+          <a class="act" data-story-link>Story camera</a>
           <button class="act" data-go="/notifications/">Notifications</button>
         </div>
         <div class="dbg" data-dbg>route: —</div>
@@ -1250,6 +1264,11 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
     `;
 
     const sheet = root.querySelector('.sheet');
+    const storyLink = root.querySelector('[data-story-link]');
+    if (storyLink) {
+      storyLink.setAttribute('href', STORY_CAMERA_URL);
+      storyLink.addEventListener('click', () => sheet.classList.remove('open'));
+    }
     dbgEl = root.querySelector('[data-dbg]');
     updateDebug();
 
@@ -1281,11 +1300,6 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
     // so these navigate directly rather than depending on its nav chrome existing.
     root.querySelectorAll('[data-go]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        if (btn.dataset.a === 'story') {
-          sheet.classList.remove('open');
-          if (!triggerCreate()) notifyNoComposer();
-          return;
-        }
         sheet.classList.remove('open');
         location.assign(btn.dataset.go);
       });
