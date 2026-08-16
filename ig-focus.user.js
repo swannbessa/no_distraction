@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      1.4.0
+// @version      1.5.0
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v1.4.0 loaded — context:',
+  console.info('[IG Focus] v1.5.0 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -131,8 +131,20 @@
       return { verdict: 'deny', why: 'explore disabled in settings' };
     }
 
-    // The reels feed tab. Note: plural. Distinct from /reel/<code>/ below.
-    if (head === 'reels') return { verdict: 'deny', why: 'reels tab' };
+    /*
+     * Plural /reels/. Two distinct things share this prefix:
+     *   /reels/            -> the Reels TAB (endless feed). Always denied.
+     *   /reels/<code>/     -> the CLIPS IMMERSIVE player for one specific reel, verified in
+     *                         Instagram's PolarisLinkBuilder as buildClipsImmersiveMediaLink.
+     *                         A reel shared in a DM may open here, so it is GATED rather than
+     *                         denied — otherwise a friend's reel would be unwatchable. It is
+     *                         the infinite-scroll surface, so the snap killer matters most here.
+     */
+    if (head === 'reels') {
+      const code = seg[1];
+      if (code && SHORTCODE_RE.test(code)) return { verdict: 'reel', code, why: 'immersive reel' };
+      return { verdict: 'deny', why: 'reels tab' };
+    }
 
     // A single reel. Gated: allowed only when arriving from a DM.
     if (head === 'reel') {
@@ -216,6 +228,7 @@
       grant.lastPath = path;
       persistGrant();
       markRoute(path, c);
+      setScrollLock(false);   // leaving a reel must restore normal scrolling
       return;
     }
 
@@ -234,7 +247,7 @@
         grant.lastPath = path;
         persistGrant();
         markRoute(path, c);
-        lockReelScroll();
+        setScrollLock(true);
         return;
       }
       redirect(safeFallback(), 'reel not opened from a DM');
@@ -250,6 +263,7 @@
         grant.lastPath = path;
         persistGrant();
         markRoute(path, c);
+        setScrollLock(false);
         return;
       }
       redirect(safeFallback(), 'story not opened from that profile');
@@ -277,7 +291,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '1.4.0';
+  const VERSION = '1.5.0';
   let dbgEl = null;
 
   function updateDebug() {
@@ -296,6 +310,7 @@
         'prev: ' + (grant.lastPath || '—') + '\n' +
         'reel grant: ' + (grant.reelCode || '—') + '  story: ' + (grant.storyUser || '—') + '\n' +
         'scrollLock: ' + (scrollLocked ? 'ON' : 'off') +
+        '  snapKilled: ' + snapLocked +
         '  backHidden: ' + backHidden +
         '  nav: ' + (document.querySelector('[data-igfocus-nav="1"]') ? 'tagged' : 'not found');
     } catch (e) {
@@ -362,23 +377,86 @@
   // Scroll lock for a granted reel
   // ─────────────────────────────────────────────────────────────────────────
 
+  /*
+   * Two independent mechanisms, because we cannot rely on knowing WHICH surface a DM-shared
+   * reel opens into. Instagram has three: /reel/<code>/ (permalink), /reels/<code>/ (the
+   * immersive infinite player), and an in-thread overlay that changes no URL at all.
+   *
+   * (1) SNAP KILLER — surface-independent, and the one that actually matters.
+   *     Instagram's reel feed scrolls by CSS scroll-snap. Nothing else in the app does: DM
+   *     threads, profile grids and post permalinks are all ordinary scrollers. So finding a
+   *     vertical scroll-snap container and disabling it kills reel-to-reel advancing without
+   *     needing to know the route, and without touching legitimate scrolling anywhere else.
+   *     Searching upward from <video> elements keeps this cheap — there are only ever a few.
+   *
+   * (2) EVENT LOCK — belt and braces for a granted reel permalink, and REMOVABLE. The v1.0
+   *     version attached window listeners permanently, so once a single reel had been opened
+   *     scrolling stayed broken app-wide, including in DMs.
+   */
+
   let scrollLocked = false;
+  let snapLocked = 0;
 
-  function lockReelScroll() {
-    if (scrollLocked) return;
-    scrollLocked = true;
+  const blockScrollEvent = (e) => { e.preventDefault(); e.stopPropagation(); };
+  const blockScrollKey = (e) => {
+    if (['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', ' ', 'Spacebar'].includes(e.key)) {
+      blockScrollEvent(e);
+    }
+  };
 
-    const block = (e) => { e.preventDefault(); e.stopPropagation(); };
+  function setScrollLock(on) {
+    if (on === scrollLocked) return;
+    scrollLocked = on;
 
-    // touchmove MUST be {passive:false} — a passive listener cannot preventDefault, and on
-    // iOS touch is the only gesture that matters. This is the whole feature on a phone.
-    window.addEventListener('touchmove', block, { passive: false, capture: true });
-    window.addEventListener('wheel', block, { passive: false, capture: true });
-    window.addEventListener('keydown', (e) => {
-      if (['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', ' ', 'Spacebar'].includes(e.key)) block(e);
-    }, { capture: true });
+    // touchmove MUST be {passive:false} — a passive listener cannot preventDefault, and touch
+    // is the only gesture that matters on a phone. The same options object shape must be used
+    // for removeEventListener or the handler is never detached.
+    const opts = { passive: false, capture: true };
+    if (on) {
+      window.addEventListener('touchmove', blockScrollEvent, opts);
+      window.addEventListener('wheel', blockScrollEvent, opts);
+      window.addEventListener('keydown', blockScrollKey, { capture: true });
+    } else {
+      window.removeEventListener('touchmove', blockScrollEvent, opts);
+      window.removeEventListener('wheel', blockScrollEvent, opts);
+      window.removeEventListener('keydown', blockScrollKey, { capture: true });
+    }
+    console.info('[IG Focus] scroll lock ' + (on ? 'ON' : 'off'));
+  }
 
-    console.info('[IG Focus] reel scroll locked');
+  function lockSnapScrollers() {
+    snapLocked = 0;
+    const videos = document.querySelectorAll('video');
+    for (const v of videos) {
+      let el = v.parentElement;
+      for (let i = 0; i < 10 && el && el !== document.body; i++) {
+        if (el.dataset.igfSnapKilled) { el = el.parentElement; continue; }
+        let cs;
+        try { cs = getComputedStyle(el); } catch (_) { break; }
+        /*
+         * VERTICAL snap only. Carousels (multi-image posts) use horizontal scroll-snap, and
+         * those must keep working — swiping between images is a feature the user asked for by
+         * name. Reel-to-reel advancing is always vertical, so keying on the axis separates the
+         * two cleanly: "y mandatory" / "block proximity" are ours, "x mandatory" is not.
+         */
+        const snapType = cs.scrollSnapType || 'none';
+        const snaps = snapType !== 'none' && /\b(y|block|both)\b/.test(snapType);
+        if (snaps) {
+          el.dataset.igfSnapKilled = '1';
+          el.style.setProperty('scroll-snap-type', 'none', 'important');
+          el.style.setProperty('overflow-y', 'hidden', 'important');
+          el.style.setProperty('overscroll-behavior', 'none', 'important');
+          snapLocked++;
+        }
+        el = el.parentElement;
+      }
+    }
+    // Children carrying scroll-snap-align keep pulling focus even once the parent is neutered.
+    if (snapLocked) {
+      document.querySelectorAll('[data-igf-snap-killed] > *').forEach((child) => {
+        child.style.setProperty('scroll-snap-align', 'none', 'important');
+      });
+    }
   }
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -583,6 +661,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
   function sweep() {
     tagNavContainer();
     hideBackControls();
+    lockSnapScrollers();
 
     // Reels nav entry, belt and braces alongside the CSS.
     document.querySelectorAll('a[href="/reels/"]').forEach((a) => {
