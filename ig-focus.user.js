@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      1.2.0
+// @version      1.3.0
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v1.2.0 loaded — context:',
+  console.info('[IG Focus] v1.3.0 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -59,7 +59,6 @@
     hideMoreMenu: false,       // keep it — settings/logout live behind it
     allowExploreSearch: true,  // the search results page lives under /explore/search/
     rewriteReelToPost: false,  // UNVERIFIED: /p/<code>/ may render a reel without the infinite feed. Test before enabling.
-    bypassUntil: 0,            // epoch ms; temporary "panic" disable
   };
 
   function loadSettings() {
@@ -77,10 +76,6 @@
   }
 
   let settings = loadSettings();
-
-  function bypassActive() {
-    return settings.bypassUntil && Date.now() < settings.bypassUntil;
-  }
 
   // ─────────────────────────────────────────────────────────────────────────
   // URL classification
@@ -213,8 +208,6 @@
   }
 
   function enforce() {
-    if (bypassActive()) return;
-
     const path = normalize(location.pathname);
     const c = classify(path);
     const prev = grant.lastPath;
@@ -276,6 +269,38 @@
     lastHandled = key;
     enforce();
     scheduleCosmetics();
+    updateDebug();
+  }
+
+  /*
+   * On-screen diagnostics. iOS has no console without tethering to a Mac and enabling Web
+   * Inspector, which is a lot of setup just to answer "which version am I even running".
+   * This puts the answer in the settings panel.
+   */
+  const VERSION = '1.3.0';
+  let dbgEl = null;
+
+  function updateDebug() {
+    if (!dbgEl) return;
+    // scrollLocked and backHidden are declared further down; a call during module evaluation
+    // would hit the temporal dead zone and throw, killing the script. Diagnostics must never
+    // be able to break the thing they diagnose.
+    try {
+      const path = normalize(location.pathname);
+      let c;
+      try { c = classify(path); } catch (e) { c = { verdict: 'ERROR', why: String(e) }; }
+      dbgEl.textContent =
+        'v' + VERSION + '  ctx: ' + (typeof unsafeWindow === 'undefined' ? 'content' : 'page') + '\n' +
+        'path: ' + path + '\n' +
+        'verdict: ' + c.verdict + '  (' + c.why + ')\n' +
+        'prev: ' + (grant.lastPath || '—') + '\n' +
+        'reel grant: ' + (grant.reelCode || '—') + '  story: ' + (grant.storyUser || '—') + '\n' +
+        'scrollLock: ' + (scrollLocked ? 'ON' : 'off') +
+        '  backHidden: ' + backHidden +
+        '  nav: ' + (document.querySelector('[data-igfocus-nav="1"]') ? 'tagged' : 'not found');
+    } catch (e) {
+      dbgEl.textContent = 'v' + VERSION + '\ndebug unavailable: ' + e;
+    }
   }
 
   // Tag <html> with the current route type so CSS can scope itself without JS re-querying.
@@ -317,7 +342,7 @@
       (c.verdict === 'reel' && !location.pathname.startsWith('/direct/') && grant.reelCode !== c.code) ||
       (c.verdict === 'story' && normalize(location.pathname) !== '/' + c.user + '/');
 
-    if (blocked && !bypassActive()) {
+    if (blocked) {
       e.preventDefault();
       e.stopPropagation();
       console.info('[IG Focus] click blocked → ' + dest.pathname + ' (' + c.why + ')');
@@ -396,16 +421,21 @@ html[data-igfocus="search"] main a[href*="/reels/"] { display: none !important; 
   [data-igfocus-nav="1"] { display: flex !important; justify-content: space-evenly !important; }
 }
 
-/* Back arrow in the top-left header. It points at the feed, which is blocked, so it is a dead
-   control that makes this feel like a patch. Locale-bound labels (EN/FR) plus the button
-   wrapper. Not load-bearing — if Instagram renames it, a stray arrow reappears, nothing more. */
+/* EVERY link to the home feed, anywhere. The feed is blocked, so all of these are dead
+   controls: the Home nav item, the Instagram wordmark in the header, and — the reason this
+   rule exists — the back arrow in the top-left, which is an anchor to "/" in the DM header.
+   Locale-proof and structure-proof, unlike matching an aria-label. */
+a[href="/"] { display: none !important; }
+
+/* Back arrow when it is a button rather than a link. aria-label IS locale-bound (verified:
+   "Back"/"Retour" are not among Instagram's locale-stable strings), so this is best-effort and
+   is backed up by the JS accessible-name sweep in hideBackControls(). */
 svg[aria-label="Back"], svg[aria-label="Retour"],
-button:has(> div > svg[aria-label="Back"]),
-button:has(> div > svg[aria-label="Retour"]),
-div[role="button"]:has(> svg[aria-label="Back"]),
-div[role="button"]:has(> svg[aria-label="Retour"]),
-a:has(> svg[aria-label="Back"]),
-a:has(> svg[aria-label="Retour"]) { display: none !important; }
+[aria-label="Back"], [aria-label="Retour"],
+button:has(svg[aria-label="Back"]), button:has(svg[aria-label="Retour"]),
+div[role="button"]:has(svg[aria-label="Back"]),
+div[role="button"]:has(svg[aria-label="Retour"]),
+a:has(svg[aria-label="Back"]), a:has(svg[aria-label="Retour"]) { display: none !important; }
 
 /* Reel tiles inside a profile grid. Scoped to profile pages via the data attribute so this
    never touches a reel a friend sent you inside a DM thread. Post tiles (/p/) are untouched,
@@ -441,7 +471,6 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
     let css = CSS;
     if (settings.hideNotifications) css += CSS_NOTIFICATIONS;
     if (settings.hideMoreMenu) css += CSS_MORE;
-    if (bypassActive()) css = '';
 
     if (!styleEl) {
       styleEl = document.createElement('style');
@@ -508,10 +537,32 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
     if (container) container.setAttribute('data-igfocus-nav', '1');
   }
 
-  function sweep() {
-    if (bypassActive()) return;
+  /*
+   * JS backstop for the back arrow. Matches the ACCESSIBLE NAME across EN/FR variants rather
+   * than an exact aria-label, then walks up to the actual clickable wrapper so the whole hit
+   * target disappears rather than just the icon inside it.
+   * Never touches anything inside the settings panel (it lives in a shadow root, so it is
+   * unreachable from here anyway) or anything that also contains a protected nav destination.
+   */
+  const BACK_NAME = /^(back|retour|revenir|précédent|precedent|go back)$/i;
+  let backHidden = 0;
 
+  function hideBackControls() {
+    backHidden = 0;
+    document.querySelectorAll('[aria-label]').forEach((el) => {
+      const name = (el.getAttribute('aria-label') || '').trim();
+      if (!BACK_NAME.test(name)) return;
+
+      let target = el.closest('a, button, [role="button"]') || el;
+      if (target.querySelector(PROTECTED_NAV)) return; // never swallow search/messages
+      target.style.setProperty('display', 'none', 'important');
+      backHidden++;
+    });
+  }
+
+  function sweep() {
     tagNavContainer();
+    hideBackControls();
 
     // Reels nav entry, belt and braces alongside the CSS.
     document.querySelectorAll('a[href="/reels/"]').forEach((a) => {
@@ -613,6 +664,12 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
           background: #1a1a1a; color: #f2f2f2; font-size: 15px;
         }
         .note { color:#888; font-size:12px; margin-top:10px; }
+        .dbg {
+          margin-top: 12px; padding: 8px; border-radius: 8px;
+          background: #141414; border: 1px solid #262626;
+          color: #7fd1a0; font: 11px/1.5 ui-monospace, Menlo, monospace;
+          white-space: pre-wrap; word-break: break-all;
+        }
       </style>
       <div class="fab" part="fab">IF</div>
       <div class="sheet">
@@ -622,8 +679,8 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
         <label>Allow search <input type="checkbox" data-k="allowExploreSearch"></label>
         <label>Reels open as posts <input type="checkbox" data-k="rewriteReelToPost"></label>
         <label>Landing route <input type="text" data-k="fallback"></label>
+        <div class="dbg" data-dbg>route: —</div>
         <div class="row">
-          <button class="act" data-a="bypass">Pause 5 min</button>
           <button class="act" data-a="close">Done</button>
         </div>
         <div class="note">"Reels open as posts" is untested — if reels break, turn it off.</div>
@@ -631,6 +688,9 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
     `;
 
     const sheet = root.querySelector('.sheet');
+    dbgEl = root.querySelector('[data-dbg]');
+    updateDebug();
+
     const sync = () => {
       root.querySelectorAll('[data-k]').forEach((el) => {
         const k = el.dataset.k;
@@ -657,15 +717,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
 
     root.querySelectorAll('[data-a]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        if (btn.dataset.a === 'bypass') {
-          settings.bypassUntil = Date.now() + 5 * 60 * 1000;
-          saveSettings(settings);
-          applyStyles();
-          sheet.classList.remove('open');
-          console.info('[IG Focus] paused for 5 minutes');
-        } else {
-          sheet.classList.remove('open');
-        }
+        sheet.classList.remove('open');
       });
     });
 
