@@ -862,7 +862,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
       d: 'M10.5 3a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15Zm10 18-5.2-5.2' },
     { key: 'notifications', href: '/notifications/', label: 'Notifications',
       d: 'M12 21s-7.5-4.35-7.5-9.75A4.25 4.25 0 0 1 12 8.4a4.25 4.25 0 0 1 7.5 2.85C19.5 16.65 12 21 12 21Z' },
-    { key: 'story', href: '/create/story/', label: 'Post a story',
+    { key: 'story', href: '/create/select/', label: 'Post a story',
       d: 'M12 4v16M4 12h16' },
     { key: 'profile', href: null, label: 'Profile',
       d: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm0 2c-4 0-7 2.2-7 5v1h14v-1c0-2.8-3-5-7-5Z' },
