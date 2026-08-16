@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube: Search Only
 // @namespace    swann.youtube-search-only
-// @version      1.2.0
+// @version      1.3.0
 // @description  Removes YouTube Shorts, every recommendation surface, and ads. Videos are reachable only through YouTube's own search.
 // @author       swann
 // @match        *://*.youtube.com/*
@@ -129,6 +129,12 @@
     neutralizeHome: true,       // replace the home feed with a search box
     killAutoplay: true,         // never roll into a video you did not choose
     killAds: true,              // video ads, banner ads, in-feed ads, overlays
+
+    // Hide the mobile bottom toolbar (Home / Shorts / Subscriptions / You)
+    // everywhere, not just on home. Note this is also the only tap route to
+    // Subscriptions and your account on mobile — the top bar keeps search and
+    // the avatar, but Subscriptions becomes URL-only. Set false to get it back.
+    hideBottomBar: true,
 
     // Your words were "videos are only accessed through the native search
     // feature", which read literally forbids the Subscriptions feed too. But you
@@ -326,9 +332,26 @@
    * it, would simply not be there any more. Hiding is reversible the instant
    * the route attribute changes; removal is not.
    */
+  /*
+   * The mobile bottom toolbar, hidden on every route (see CONFIG.hideBottomBar).
+   *
+   * Kept separate from HOME_CHROME because it is NOT route-gated: the top bar
+   * is only hidden on home, where our panel replaces it, but the bottom bar is
+   * Home / Shorts / Subscriptions / You — nothing there leads anywhere this
+   * extension wants you to go, on any page.
+   *
+   * CSS-only, never swept. Same reasoning as HOME_CHROME: this chrome is built
+   * once and reused for the whole SPA session, so detaching it would remove it
+   * permanently rather than only on the routes we intend.
+   */
+  const ALWAYS_HIDDEN_CHROME = [
+    'ytm-pivot-bar-renderer',
+    '.pivot-bar',
+    '#pivot-bar',
+  ];
+
   const HOME_CHROME = [
     // mobile
-    'ytm-pivot-bar-renderer',        // bottom toolbar
     'ytm-mobile-topbar-renderer',    // top bar: logo + search icon
     'ytm-header',
     '#header-bar',
@@ -439,6 +462,16 @@
       ${CONFIG.killShorts ? `${shortsRules} { display: none !important; }` : ''}
 
       ${CONFIG.killAds ? `${adRules} { display: none !important; }` : ''}
+
+      ${CONFIG.hideBottomBar ? `
+      /* Bottom toolbar, every route. Not gated on data-yso-route. */
+      ${ALWAYS_HIDDEN_CHROME.join(',\n')} { display: none !important; }
+
+      /* Mobile YouTube reserves space at the bottom for the toolbar. With the
+         bar gone that becomes dead space under the content, so reclaim it. */
+      body { padding-bottom: 0 !important; }
+      ytm-app { padding-bottom: 0 !important; }
+      ` : ''}
 
       ${CONFIG.killShorts ? `
       /* Rename-resilient: any card linking to a Short. Native CSS :has(),
@@ -725,7 +758,7 @@
    * On-screen diagnostics (CONFIG.debug only)
    * ======================================================================== */
 
-  const VERSION = '1.2.0';
+  const VERSION = '1.3.0';
   let dbgEl = null;
 
   function ensureDebugPanel() {
