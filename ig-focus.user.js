@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      3.1.1
+// @version      3.2.0
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v3.1.1 loaded — context:',
+  console.info('[IG Focus] v3.2.0 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -131,6 +131,13 @@
     // but the ROUTE is always allowed so the toggle can never strand you.
     if (head === 'notifications') return { verdict: 'allow', why: 'notifications' };
 
+    // The composer's own routes, permitted only inside the compose window.
+    if (head === 'create') {
+      return composeActive()
+        ? { verdict: 'allow', why: 'story composer' }
+        : { verdict: 'deny', why: 'create (not composing)' };
+    }
+
     /*
      * /explore/ is ALLOWED, which looks wrong but isn't. On mobile the search button is the
      * Explore anchor (verified in Instagram's bundle), so search is unreachable if this route
@@ -214,6 +221,18 @@
    */
   const COMPOSE_WINDOW_MS = 45000;
 
+  /*
+   * Routes the composer flow itself uses. /create/story/ is REAL — logged out it 302s to
+   * /accounts/login/?next=%2Fcreate%2Fstory%2F, the same signature /direct/inbox/ gives.
+   * /create/select/ is NOT: it returns 200 and renders the profile of a user named @create.
+   * After being burned by the latter I denied all of /create/, which also banned the real
+   * route — so the moment Instagram's flow navigated there, the router evicted the composer.
+   */
+  function isComposerPath(pathname) {
+    const seg = segments(pathname);
+    return seg.length === 0 || seg[0] === 'create';
+  }
+
   function composeActive() {
     if (grant.composeUntil && Date.now() < grant.composeUntil) return true;
     /*
@@ -223,7 +242,7 @@
      * returned with a photo chosen and was immediately redirected away.
      */
     try {
-      if (segments(normalize(location.pathname)).length === 0 &&
+      if (isComposerPath(normalize(location.pathname)) &&
           document.querySelector('div[role="dialog"], input[type="file"]')) return true;
     } catch (_) {}
     return false;
@@ -362,7 +381,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '3.1.1';
+  const VERSION = '3.2.0';
   let dbgEl = null;
 
   /*
@@ -448,7 +467,10 @@
   function markRoute(path, c) {
     const seg = segments(path);
     let kind = 'other';
+    // Only the STRIPPED FEED gets kind="compose". The real composer at /create/story/ must not
+    // be stripped — the CSS that blanks the feed would blank the editor along with it.
     if (seg.length === 0 && composeActive()) kind = 'compose';
+    else if (seg[0] === 'create') kind = 'composer';
     else if (c.verdict === 'reel') kind = 'reel';
     else if (c.verdict === 'story') kind = 'story';
     else if (seg[0] === 'direct') kind = 'direct';
@@ -675,12 +697,16 @@
   function composeKeepAlive() {
     if (!composeActive()) { composerSeenAt = 0; return; }
 
-    if (segments(normalize(location.pathname)).length !== 0) {
-      exitCompose();               // navigated off "/": the window must not linger
+    if (!isComposerPath(normalize(location.pathname))) {
+      exitCompose();               // left the composer flow: the window must not linger
       composeArmed = false;
       composerSeenAt = 0;
       return;
     }
+
+    // Inside the flow (including /create/story/), keep the window rolling.
+    grant.composeUntil = Date.now() + COMPOSE_WINDOW_MS;
+    persistGrant();
 
     const busy = !!document.querySelector('div[role="dialog"], input[type="file"]');
     if (busy) {
@@ -699,7 +725,7 @@
 
   function armComposeClick() {
     if (composeArmed || !composeActive()) return;
-    if (segments(normalize(location.pathname)).length !== 0) return;  // only on "/"
+    if (segments(normalize(location.pathname)).length !== 0) return;  // fallback path only
     composeArmed = true;
 
     let tries = 0;
@@ -1286,7 +1312,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
        */
       enterCompose();
       toast('Opening the composer…');
-      location.assign('/');
+      location.assign('/create/story/');
     });
 
     syncBarHrefs();
@@ -1454,7 +1480,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
         if (openCreateMenu()) { toast('Choose "Story" in the menu'); return; }
         enterCompose();
         toast('Opening the composer…');
-        location.assign('/');
+        location.assign('/create/story/');
       });
     }
     dbgEl = root.querySelector('[data-dbg]');
