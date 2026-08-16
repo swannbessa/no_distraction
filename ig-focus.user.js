@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      1.3.0
+// @version      1.4.0
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v1.3.0 loaded — context:',
+  console.info('[IG Focus] v1.4.0 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -277,7 +277,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '1.3.0';
+  const VERSION = '1.4.0';
   let dbgEl = null;
 
   function updateDebug() {
@@ -538,23 +538,43 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
   }
 
   /*
-   * JS backstop for the back arrow. Matches the ACCESSIBLE NAME across EN/FR variants rather
-   * than an exact aria-label, then walks up to the actual clickable wrapper so the whole hit
-   * target disappears rather than just the icon inside it.
-   * Never touches anything inside the settings panel (it lives in a shadow root, so it is
-   * unreachable from here anyway) or anything that also contains a protected nav destination.
+   * JS backstop for the back arrow.
+   *
+   * SCOPE MATTERS. There are two different back arrows and only one is dead:
+   *   - on the inbox ROOT (/direct/ or /direct/inbox/) it exits to the feed, which is blocked,
+   *     so it is a dead control and should go;
+   *   - inside a CONVERSATION (/direct/t/<id>/) it returns to the inbox list, which is the only
+   *     way out of a thread on mobile. Hiding that one traps the user.
+   * So this runs only on the inbox root, and additionally refuses to hide any anchor whose
+   * destination classifies as allowed.
    */
   const BACK_NAME = /^(back|retour|revenir|précédent|precedent|go back)$/i;
+  const INBOX_ROOT_RE = /^\/direct\/(inbox\/)?$/;
   let backHidden = 0;
 
   function hideBackControls() {
     backHidden = 0;
+
+    // Only the inbox root has a back arrow pointing at something blocked.
+    if (!INBOX_ROOT_RE.test(normalize(location.pathname))) return;
+
     document.querySelectorAll('[aria-label]').forEach((el) => {
       const name = (el.getAttribute('aria-label') || '').trim();
       if (!BACK_NAME.test(name)) return;
 
-      let target = el.closest('a, button, [role="button"]') || el;
+      const target = el.closest('a, button, [role="button"]') || el;
       if (target.querySelector(PROTECTED_NAV)) return; // never swallow search/messages
+
+      // If it is a real link somewhere we allow, it is useful navigation — leave it alone.
+      const href = target.getAttribute && target.getAttribute('href');
+      if (href && href !== '/') {
+        try {
+          const dest = new URL(href, location.origin);
+          if (dest.origin === location.origin &&
+              classify(normalize(dest.pathname)).verdict === 'allow') return;
+        } catch (_) { /* unparseable href — fall through and hide */ }
+      }
+
       target.style.setProperty('display', 'none', 'important');
       backHidden++;
     });
