@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         YouTube: Search Only
 // @namespace    swann.youtube-search-only
-// @version      1.4.0
-// @description  Removes YouTube Shorts, every recommendation surface, and ads. Videos are reachable only through YouTube's own search.
+// @version      1.5.0
+// @description  Removes YouTube Shorts, recommendations, comments and ads. Videos are reachable only through YouTube's own search.
 // @author       swann
 // @match        *://*.youtube.com/*
 // @match        *://*.youtube-nocookie.com/*
@@ -89,7 +89,7 @@
  * VERIFY (open each, confirm the expected result):
  *   youtube.com                   -> search panel, no feed
  *   search for anything           -> results fine, zero Shorts, no Shorts chip
- *   open a video                  -> plays; no related list; comments work
+ *   open a video                  -> plays; no related list; NO comments
  *   let it end                    -> no suggestion grid, does not auto-advance
  *   pause it                      -> no "more videos" overlay
  *   paste a /shorts/<id> URL      -> never renders, you land on the search panel
@@ -129,6 +129,7 @@
     neutralizeHome: true,       // replace the home feed with a search box
     killAutoplay: true,         // never roll into a video you did not choose
     killAds: true,              // video ads, banner ads, in-feed ads, overlays
+    hideComments: true,         // the comment section on every video
 
     // Hide the mobile bottom toolbar (Home / Shorts / Subscriptions / You)
     // everywhere, not just on home. Note this is also the only tap route to
@@ -348,6 +349,45 @@
    * once and reused for the whole SPA session, so detaching it would remove it
    * permanently rather than only on the routes we intend.
    */
+  /*
+   * Comments, everywhere.
+   *
+   * Element names taken from live watch payloads rather than guessed: mobile
+   * ships commentsEntryPointTeaserViewModel and commentTeaserCarouselItemViewModel
+   * (the teaser row on the watch page), desktop ships commentsHeaderRenderer,
+   * and on BOTH the section itself lives in an engagement panel identified as
+   * "engagement-panel-comments-section".
+   *
+   * The two attribute rules are deliberately keyed on that exact identifier.
+   * The same panel machinery hosts "engagement-panel-structured-description",
+   * which is the video description and must survive — so a rule matching
+   * engagement panels generally would take the description with it.
+   *
+   * View-model elements are inconsistent about the ytm- prefix (grid-shelf-view-model
+   * has none, ytm-shorts-lockup-view-model does), so both spellings are listed.
+   */
+  const COMMENT_SELECTORS = [
+    // desktop
+    'ytd-comments',
+    '#comments',
+    'ytd-comments-entry-point-header-renderer',
+    'ytd-comment-thread-renderer',
+    'ytd-comments-header-renderer',
+    // mobile
+    'ytm-comment-section-renderer',
+    'ytm-comments-entry-point-header-renderer',
+    'comments-entry-point-teaser-view-model',
+    'ytm-comments-entry-point-teaser-view-model',
+    'comment-teaser-carousel-item-view-model',
+    'ytm-comment-teaser-carousel-item-view-model',
+    '.comments-entry-point-teaser',
+    // the engagement panel that hosts the section, both platforms. Keyed on the
+    // comments identifier only — never the panel element itself.
+    '[target-id="engagement-panel-comments-section"]',
+    '[panel-identifier="engagement-panel-comments-section"]',
+    '[data-panel-identifier="engagement-panel-comments-section"]',
+  ];
+
   const ALWAYS_HIDDEN_CHROME = [
     'ytm-pivot-bar-renderer',
     '.pivot-bar',
@@ -440,6 +480,12 @@
       ${CONFIG.killShorts ? `${shortsRules} { display: none !important; }` : ''}
 
       ${CONFIG.killAds ? `${adRules} { display: none !important; }` : ''}
+
+      ${CONFIG.hideComments ? `
+      /* Comments, all videos. Keyed on the comments panel identifier so the
+         video description panel, which uses the same machinery, survives. */
+      ${compiled.comments} { display: none !important; }
+      ` : ''}
 
       ${CONFIG.hideBottomBar ? `
       /* Bottom toolbar, every route. Not gated on data-yso-route. */
@@ -648,7 +694,7 @@
     return removed;
   }
 
-  const VERSION = '1.4.0';
+  const VERSION = '1.5.0';
   let dbgEl = null;
 
   function ensureDebugPanel() {
@@ -725,6 +771,7 @@
       recs: check(RECOMMENDATION_SELECTORS),
       ads: check(AD_SELECTORS),
       home: check(HOME_SELECTORS),
+      comments: check(COMMENT_SELECTORS),
       homeChrome: check(HOME_CHROME),
       alwaysChrome: check(ALWAYS_HIDDEN_CHROME),
     };

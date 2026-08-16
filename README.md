@@ -23,12 +23,14 @@ against this repo.
 Removes the home feed (replaced with a search box), every Shorts surface
 (shelves, lockups, nav entries, channel tabs, search results, notifications,
 direct `/shorts/` links), the watch-page related list, the end-of-video
-suggestion grid, pause overlays, info cards, mixes and radio auto-playlists, and
-autoplay to an unchosen next video.
+suggestion grid, pause overlays, info cards, mixes and radio auto-playlists,
+autoplay to an unchosen next video, the mobile bottom toolbar, and the comment
+section on every video.
 
-Keeps working: search and results, playback, player controls, comments,
+Keeps working: search and results, playback, player controls, video
 descriptions, channel Videos/Playlists tabs, your own playlists, Watch Later,
-history, login, and the Subscriptions feed.
+history, login, and the Subscriptions feed (URL-only now that the bottom
+toolbar is hidden).
 
 Configuration is the `CONFIG` block at the top of the file.
 
