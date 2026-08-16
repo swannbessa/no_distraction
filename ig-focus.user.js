@@ -1,13 +1,13 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      1.0.0
+// @version      1.1.0
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
 // @match        https://instagram.com/*
 // @run-at       document-start
-// @inject-into  page
+// @inject-into  content
 // @grant        none
 // @updateURL   https://raw.githubusercontent.com/bessa75/no_distraction/main/ig-focus.meta.js
 // @downloadURL https://raw.githubusercontent.com/bessa75/no_distraction/main/ig-focus.user.js
@@ -23,17 +23,28 @@
  * So routing is the PRIMARY mechanism and cosmetic hiding is only a secondary polish layer.
  * Anything not explicitly allowed redirects to the fallback route.
  *
- * WHY @inject-into page + @grant none:
- * Running in the page's own JS context lets us patch history.pushState directly, so an SPA
- * route change is blocked SYNCHRONOUSLY, before Instagram renders it. A content-script
- * context (the only place Userscripts exposes GM_* APIs) cannot do this — it would leave a
- * ~200ms window where a reel is already playing. We give up GM.setValue/GM.addStyle for
- * that; localStorage and a manual <style> element cover both jobs.
- * Side benefit: this exact file also runs in Violentmonkey/Tampermonkey on desktop.
+ * WHY @inject-into content (NOT page):
+ * v1.0 used page context so it could patch history.pushState directly. That silently never
+ * ran. Instagram's CSP script-src is a nonce + host allowlist with no 'unsafe-inline' and no
+ * extension scheme, and page-context injection works by adding a <script> tag — an ordinary
+ * page script, subject to that CSP. Instagram blocks it.
+ *
+ * Content context is injected by the engine, so CSP does not apply. The cost is that we can
+ * no longer patch history: a content script has its own window/history wrappers and cannot
+ * observe the page's own pushState calls. Route detection therefore relies on
+ * popstate + a MutationObserver + a polling safety net (see "Navigation detection").
+ *
+ * localStorage still works (same origin), and CSP style-src includes 'unsafe-inline', so
+ * injecting a <style> element is fine.
  */
 
 (function () {
   'use strict';
+
+  // Loud on purpose: if this line is absent from the console, the script is not running at
+  // all and nothing below matters. That distinction was expensive to establish once already.
+  console.info('[IG Focus] v1.1.0 loaded — context:',
+    typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
   // Settings
@@ -277,27 +288,47 @@
     try { document.documentElement.setAttribute('data-igfocus', kind); } catch (_) {}
   }
 
-  // ── Navigation interception ──
-  // (a) Patch history in the page context. This is the front line: it fires synchronously,
-  //     before Instagram's router renders the new view.
-  try {
-    const wrap = (fn) => function () {
-      const r = fn.apply(this, arguments);
-      queueMicrotask(onRouteChange);
-      return r;
-    };
-    history.pushState = wrap(history.pushState);
-    history.replaceState = wrap(history.replaceState);
-  } catch (e) {
-    console.warn('[IG Focus] history patch failed, falling back to polling', e);
-  }
+  // ── Navigation detection ──
+  //
+  // We are in an isolated world, so patching history here would NOT see the page's own
+  // pushState calls — that approach is a well-known trap and is deliberately not used.
+  // Three real signals instead, each independently sufficient:
 
-  // (b) Back/forward and hash changes.
+  // (a) Back/forward and hash changes. These DO cross the world boundary.
   window.addEventListener('popstate', onRouteChange);
   window.addEventListener('hashchange', onRouteChange);
 
-  // (c) Backstop poll. Cheap, and immune to any of the above failing.
-  setInterval(onRouteChange, 250);
+  // (b) Click capture. Instagram navigates via <a> elements; catching the click gives us the
+  //     destination BEFORE the SPA routes to it, which is the closest we get to synchronous
+  //     blocking without page-context access.
+  document.addEventListener('click', (e) => {
+    const a = e.target && e.target.closest && e.target.closest('a[href]');
+    if (!a) return;
+    let dest;
+    try { dest = new URL(a.href, location.origin); } catch (_) { return; }
+    if (dest.origin !== location.origin) return;
+
+    const c = classify(normalize(dest.pathname));
+    const blocked =
+      c.verdict === 'deny' ||
+      (c.verdict === 'reel' && !location.pathname.startsWith('/direct/') && grant.reelCode !== c.code) ||
+      (c.verdict === 'story' && normalize(location.pathname) !== '/' + c.user + '/');
+
+    if (blocked && !bypassActive()) {
+      e.preventDefault();
+      e.stopPropagation();
+      console.info('[IG Focus] click blocked → ' + dest.pathname + ' (' + c.why + ')');
+    } else {
+      // Let it through, but re-check immediately after the SPA settles.
+      queueMicrotask(onRouteChange);
+    }
+  }, true);
+
+  // (c) Polling safety net. Catches programmatic navigations that produce no click and no
+  //     popstate. 400ms rather than something tighter because Safari throttles timers and
+  //     this runs on a phone; the MutationObserver below covers the responsiveness gap by
+  //     re-checking the URL whenever Instagram actually renders something.
+  setInterval(onRouteChange, 400);
 
   // ─────────────────────────────────────────────────────────────────────────
   // Scroll lock for a granted reel
@@ -453,7 +484,12 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
   }
 
   function startObserver() {
-    const obs = new MutationObserver(scheduleCosmetics);
+    // Also re-check the route here. Instagram rendering new DOM is the earliest reliable
+    // signal that a client-side navigation happened, and it beats waiting for the poll.
+    const obs = new MutationObserver(() => {
+      onRouteChange();
+      scheduleCosmetics();
+    });
     obs.observe(document.documentElement, { childList: true, subtree: true });
     scheduleCosmetics();
   }
