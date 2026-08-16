@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      3.2.1
+// @version      3.3.0
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v3.2.1 loaded — context:',
+  console.info('[IG Focus] v3.3.0 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -174,7 +174,14 @@
     // A single post — photos, carousels, and regular video posts. Always allowed.
     if (head === 'p') return { verdict: 'allow', why: 'single post' };
 
-    // Stories. Gated: allowed only when opened from that same user's profile.
+    // Stories. Gated by origin — EXCEPT your own, which is always allowed: checking what you
+    // posted is not the doomscrolling this tool exists to prevent.
+    if (head === 'stories') {
+      const own = (settings.username || '').toLowerCase();
+      if (own && (seg[1] || '').toLowerCase() === own) {
+        return { verdict: 'allow', why: 'your own story' };
+      }
+    }
     if (head === 'stories') {
       const user = seg[1];
       if (user && USERNAME_RE.test(user)) return { verdict: 'story', user: user.toLowerCase(), why: 'story' };
@@ -381,7 +388,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '3.2.1';
+  const VERSION = '3.3.0';
   let dbgEl = null;
 
   /*
@@ -851,9 +858,12 @@ html[data-igfocus-bar="1"] body { padding-bottom: 62px !important; }
 /* COMPOSE MODE: keep the header (which holds the + create button) and hide everything else.
    Posts are <article> elements; the stories tray and suggestion rails live in main/section. */
 html[data-igfocus="compose"] main article,
-html[data-igfocus="compose"] main section,
-html[data-igfocus="compose"] main [role="feed"],
-html[data-igfocus="compose"] main > div > div > div:nth-child(n+2) { display: none !important; }
+html[data-igfocus="compose"] main [role="feed"] { display: none !important; }
+
+/* Other people's stories in the tray go; yours stays (the rule for it is built in JS, where
+   the username is known). Without this the tray would be a row of other people's faces —
+   precisely the pull we are removing. */
+html[data-igfocus="compose"] main a[href^="/stories/"] { display: none !important; }
 html[data-igfocus="compose"] main { min-height: 0 !important; }
 /* The composer is a dialog — it must survive the stripping above. */
 html[data-igfocus="compose"] div[role="dialog"],
@@ -873,12 +883,24 @@ svg[aria-label="Settings"], svg[aria-label="Paramètres"],
 svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
 `;
 
+  /*
+   * Re-show your own story in the tray. Built here rather than in the static CSS because it
+   * needs the username, which is learned at runtime from the native nav.
+   */
+  function ownStoryCSS(user) {
+    const u = String(user).replace(/["\\]/g, '');
+    if (!u) return '';
+    return 'html[data-igfocus="compose"] main a[href^="/stories/' + u + '/"] ' +
+           '{ display: revert !important; }\n';
+  }
+
   let styleEl = null;
 
   function applyStyles() {
     let css = CSS;
     if (settings.hideNotifications) css += CSS_NOTIFICATIONS;
     if (settings.hideMoreMenu) css += CSS_MORE;
+    if (settings.username) css += ownStoryCSS(settings.username);
 
     if (!styleEl) {
       styleEl = document.createElement('style');
@@ -1203,6 +1225,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
       if (segs.length === 1 && USERNAME_RE.test(segs[0]) && !RESERVED.has(segs[0].toLowerCase())) {
         settings.username = segs[0];
         saveSettings(settings);
+        applyStyles();   // the own-story rule needs the username; rebuild now that we have it
         return;
       }
     }
