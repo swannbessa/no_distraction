@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube: Search Only
 // @namespace    swann.youtube-search-only
-// @version      1.1.1
+// @version      1.1.2
 // @description  Removes YouTube Shorts, every recommendation surface, and ads. Videos are reachable only through YouTube's own search.
 // @author       swann
 // @match        *://*.youtube.com/*
@@ -641,6 +641,8 @@
   }
 
   let removed = 0;
+  let passes = 0;
+  const recentRemovals = [];
 
   function remove(node, why) {
     if (!isSafeToRemove(node)) return;
@@ -650,19 +652,113 @@
     }
     node.remove();
     removed++;
+    // Keep the last few reasons so the on-screen panel can show WHAT is being
+    // removed on a page where something looks broken. This is the whole point:
+    // on iOS there is no console unless the phone is tethered to a Mac with Web
+    // Inspector enabled, which is far too much setup to answer "why is search
+    // empty". The sibling IG Focus script reached the same conclusion.
+    recentRemovals.unshift(why);
+    if (recentRemovals.length > 6) recentRemovals.pop();
+  }
+
+  /* ==========================================================================
+   * On-screen diagnostics (CONFIG.debug only)
+   * ======================================================================== */
+
+  const VERSION = '1.1.2';
+  let dbgEl = null;
+
+  function ensureDebugPanel() {
+    if (!CONFIG.debug || dbgEl || !document.body) return;
+    dbgEl = document.createElement('pre');
+    dbgEl.id = 'yso-debug';
+    dbgEl.setAttribute('style', [
+      'position:fixed', 'left:4px', 'bottom:4px', 'z-index:2147483647',
+      'margin:0', 'padding:6px 8px', 'max-width:92vw',
+      'font:11px/1.35 ui-monospace,Menlo,monospace',
+      'white-space:pre-wrap', 'color:#0f0', 'background:rgba(0,0,0,.85)',
+      'border:1px solid #0f0', 'border-radius:6px', 'pointer-events:auto',
+    ].join(';'));
+    // Tap to dismiss, so it can never sit on top of something you need.
+    dbgEl.addEventListener('click', () => dbgEl.remove());
+    document.body.appendChild(dbgEl);
+  }
+
+  function updateDebugPanel(route) {
+    if (!CONFIG.debug) return;
+    ensureDebugPanel();
+    if (!dbgEl || !dbgEl.isConnected) return;
+
+    const ctx = (typeof unsafeWindow === 'undefined') ? 'page?' : 'content';
+    const searchInput = document.querySelector(
+      'input[name="search_query"], ytm-searchbox, #search-input, ytd-searchbox'
+    );
+    const results = document.querySelectorAll(
+      'ytm-video-with-context-renderer, ytd-video-renderer'
+    ).length;
+
+    dbgEl.textContent =
+      `yso v${VERSION}  ctx:${ctx}  passes:${passes}\n` +
+      `path: ${location.pathname}\n` +
+      `route: ${route}   html[data-yso-route]=${document.documentElement.getAttribute('data-yso-route')}\n` +
+      `search box: ${searchInput ? 'present' : 'MISSING'}   result items: ${results}\n` +
+      `removed total: ${removed}\n` +
+      `last removed: ${recentRemovals.join(', ') || '(none)'}\n` +
+      `(tap to dismiss)`;
+  }
+
+  /*
+   * Selector lists are compiled ONCE into a single comma-joined query.
+   *
+   * The previous version ran one querySelectorAll per selector — about ninety
+   * full document walks per pass. That is fine on a short page and ruinous on
+   * an infinite-scrolling results page, where the MutationObserver fires
+   * continuously against a DOM that keeps growing. The main thread saturates
+   * and the page stops responding to taps, which is indistinguishable from
+   * "search is broken".
+   *
+   * Compiling also lets us drop selectors this engine cannot parse. That
+   * matters more once they are joined: in a comma-joined query a single
+   * unsupported selector invalidates the ENTIRE query, so one bad entry would
+   * silently disable every rule in the list.
+   */
+  let compiled = null;
+
+  function compileSelectors() {
+    const check = (list) => {
+      const valid = [];
+      for (const sel of list) {
+        try {
+          document.querySelector(sel);
+          valid.push(sel);
+        } catch (_) {
+          console.warn('[yt-search-only] dropped unsupported selector:', sel);
+        }
+      }
+      return valid.join(',');
+    };
+    compiled = {
+      shorts: check(SHORTS_SELECTORS),
+      recs: check(RECOMMENDATION_SELECTORS),
+      ads: check(AD_SELECTORS),
+      home: check(HOME_SELECTORS),
+    };
   }
 
   function sweepNamed(root) {
-    const lists = [];
-    if (CONFIG.killShorts) lists.push(SHORTS_SELECTORS);
-    if (CONFIG.killRecommendations) lists.push(RECOMMENDATION_SELECTORS);
-    if (CONFIG.killAds) lists.push(AD_SELECTORS);
-    for (const list of lists) {
-      for (const sel of list) {
-        let nodes;
-        try { nodes = root.querySelectorAll(sel); } catch (_) { continue; }
-        for (const n of nodes) remove(n, sel);
-      }
+    if (!compiled) compileSelectors();
+
+    const queries = [];
+    if (CONFIG.killShorts && compiled.shorts) queries.push(compiled.shorts);
+    if (CONFIG.killRecommendations && compiled.recs) queries.push(compiled.recs);
+    if (CONFIG.killAds && compiled.ads) queries.push(compiled.ads);
+
+    for (const q of queries) {
+      let nodes;
+      try { nodes = root.querySelectorAll(q); } catch (_) { continue; }
+      // Reason is the tag name rather than the selector now that they are
+      // joined — which is actually more useful in the debug panel.
+      for (const n of nodes) remove(n, n.tagName.toLowerCase());
     }
   }
 
@@ -689,14 +785,16 @@
     let route;
     try { route = classify(location.pathname); } catch (_) { return; }
     if (route !== 'neutralize') return;
-    for (const sel of HOME_SELECTORS) {
-      let nodes;
-      try { nodes = root.querySelectorAll(sel); } catch (_) { continue; }
-      for (const n of nodes) {
-        // Never remove a container that holds our own replacement panel.
-        if (n.querySelector?.('.yso-panel')) continue;
-        remove(n, 'home:' + sel);
-      }
+
+    if (!compiled) compileSelectors();
+    if (!compiled.home) return;
+
+    let nodes;
+    try { nodes = root.querySelectorAll(compiled.home); } catch (_) { return; }
+    for (const n of nodes) {
+      // Never remove a container that holds our own replacement panel.
+      if (n.querySelector?.('.yso-panel')) continue;
+      remove(n, 'home:' + n.tagName.toLowerCase());
     }
   }
 
@@ -983,10 +1081,28 @@
    * ======================================================================== */
 
   let scheduled = false;
+  let lastPassAt = 0;
+
+  /*
+   * Minimum gap between full passes.
+   *
+   * YouTube's infinite scroll fires mutations in a near-continuous stream, and
+   * coalescing to one pass per animation frame is not enough on a phone: that
+   * is still up to 60 full document sweeps a second against a DOM that keeps
+   * growing as more results load. 200ms is imperceptible for hiding content
+   * that is already hidden by CSS, and it keeps the main thread free for
+   * scrolling and tap handling.
+   *
+   * Navigation-driven passes bypass this via schedule(true) — those need to be
+   * immediate, and they are rare.
+   */
+  const MIN_PASS_INTERVAL = 200;
 
   function pass() {
     scheduled = false;
     if (document.hidden) return;
+    lastPassAt = (typeof performance !== 'undefined' ? performance.now() : 0);
+    passes++;
     const root = document.body || document.documentElement;
     if (!root) return;
 
@@ -1027,13 +1143,17 @@
     } catch (_) {}
 
     if (route === 'neutralize') injectPanel(); else removePanel();
+
+    updateDebugPanel(route);
     if (removed !== before) log(`removed ${removed - before} node(s)`);
   }
 
-  function schedule() {
+  function schedule(force) {
     if (scheduled) return;
     scheduled = true;
-    requestAnimationFrame(pass);
+    const now = (typeof performance !== 'undefined' ? performance.now() : 0);
+    const wait = force ? 0 : Math.max(0, MIN_PASS_INTERVAL - (now - lastPassAt));
+    setTimeout(() => requestAnimationFrame(pass), wait);
   }
 
   /*
@@ -1043,7 +1163,7 @@
    */
   function burst() {
     let n = 0;
-    const t = setInterval(() => { schedule(); if (++n >= 8) clearInterval(t); }, 150);
+    const t = setInterval(() => { schedule(true); if (++n >= 8) clearInterval(t); }, 150);
   }
 
   /* ==========================================================================
