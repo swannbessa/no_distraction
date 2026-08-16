@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      1.9.0
+// @version      2.0.0
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v1.9.0 loaded — context:',
+  console.info('[IG Focus] v2.0.0 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -317,7 +317,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '1.9.0';
+  const VERSION = '2.0.0';
   let dbgEl = null;
 
   function updateDebug() {
@@ -454,6 +454,38 @@
     console.info('[IG Focus] scroll lock ' + (on ? 'ON' : 'off'));
   }
 
+  /*
+   * The decisive lock: pin scrollTop.
+   *
+   * preventDefault on touchmove has two holes, and both were being hit. It cannot cancel a
+   * gesture that is already in flight, and it does nothing at all against programmatic scroll
+   * — which is exactly how Instagram's snap animation advances to the next reel. Hence "I have
+   * to try a few times but I still can".
+   *
+   * Watching the scroll event and writing the position straight back closes both: whatever
+   * moves the scroller, touch or script, it is put back on the next frame. Scoped only to
+   * containers the vertical-snap test already identified as reel feeds.
+   */
+  function pinScroller(el) {
+    if (el.dataset.igfPinned) return;
+    el.dataset.igfPinned = '1';
+    const pinnedAt = el.scrollTop;
+    el.addEventListener('scroll', () => {
+      if (!el.dataset.igfPinned) return;
+      if (Math.abs(el.scrollTop - pinnedAt) > 1) el.scrollTop = pinnedAt;
+    }, { passive: true });
+  }
+
+  function unpinAll() {
+    document.querySelectorAll('[data-igf-pinned]').forEach((el) => {
+      delete el.dataset.igfPinned;
+      el.style.removeProperty('overflow-y');
+      el.style.removeProperty('scroll-snap-type');
+      el.style.removeProperty('overscroll-behavior');
+      delete el.dataset.igfSnapKilled;
+    });
+  }
+
   function lockSnapScrollers() {
     snapLocked = 0;
     const videos = document.querySelectorAll('video');
@@ -481,6 +513,7 @@
           el.style.setProperty('scroll-snap-type', 'none', 'important');
           el.style.setProperty('overflow-y', 'hidden', 'important');
           el.style.setProperty('overscroll-behavior', 'none', 'important');
+          pinScroller(el);
           snapLocked++;
         }
         el = el.parentElement;
@@ -511,7 +544,12 @@
      */
     const onReelRoute = /^\/reels?\//.test(location.pathname);
     const recentlySeen = (Date.now() - lastSnapSeen) < 1500;
-    setScrollLock(snapLocked > 0 || onReelRoute || recentlySeen);
+    const shouldLock = snapLocked > 0 || onReelRoute || recentlySeen;
+    setScrollLock(shouldLock);
+
+    // Fully release once we are clear of reels, or the pin would freeze an unrelated scroller
+    // that later reuses the same element.
+    if (!shouldLock) unpinAll();
   }
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -584,7 +622,8 @@ html[data-igfocus="reel"] button[aria-label="Suivant"],
 html[data-igfocus="reel"] button[aria-label="Go back"],
 html[data-igfocus="reel"] button[aria-label="Précédent"] { display: none !important; }
 
-/* Keep content clear of the replacement bar we inject when Instagram hides its own. */
+/* Our bar replaces Instagram's entirely, so hide theirs and keep content clear of ours. */
+html[data-igfocus-bar="1"] [data-igfocus-nav="1"] { display: none !important; }
 html[data-igfocus-bar="1"] body { padding-bottom: 62px !important; }
 
 /* Mobile web nags to install the native app. */
@@ -630,7 +669,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
    */
   // Nav destinations that must survive no matter what. Search is /explore/ on mobile.
   const PROTECTED_NAV = 'a[href="/explore/"], a[href^="/direct"], a[href^="/explore/search"], ' +
-                        'a[href="/notifications/"], a[href="/create/story/"]';
+                        'a[href="/notifications/"], a[href^="/create/"]';
 
   function hideNavItemFor(anchor) {
     let el = anchor;
@@ -763,7 +802,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
   const INJECT = [
     { key: 'notifications', href: '/notifications/', label: 'Notifications',
       path: 'M16.792 3.904A4.989 4.989 0 0 1 21.5 9.122c0 3.072-2.652 4.959-5.197 7.222-2.512 2.243-3.865 3.469-4.303 3.752-.477-.309-2.143-1.823-4.303-3.752C5.152 14.081 2.5 12.194 2.5 9.122a4.989 4.989 0 0 1 4.708-5.218 4.21 4.21 0 0 1 3.675 1.941c.84 1.175.98 1.763 1.12 1.763s.278-.588 1.11-1.766a4.17 4.17 0 0 1 3.679-1.938m0-2a6.04 6.04 0 0 0-4.797 2.127 6.052 6.052 0 0 0-4.787-2.127A6.985 6.985 0 0 0 .5 9.122c0 3.61 2.55 5.827 5.015 7.97.283.246.569.494.853.747l1.027.918a44.998 44.998 0 0 0 3.518 3.018 2 2 0 0 0 2.174 0 45.263 45.263 0 0 0 3.626-3.115l.922-.824c.293-.26.59-.519.885-.774 2.334-2.025 4.98-4.32 4.98-7.94a6.985 6.985 0 0 0-6.708-7.218Z' },
-    { key: 'story', href: '/create/story/', label: 'Post a story',
+    { key: 'story', href: '/create/select/', label: 'Post a story',
       path: 'M2 12h20M12 2v20' },
   ];
 
@@ -849,19 +888,45 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
     }
   }
 
+  /*
+   * Posting a story is a MODAL, not a route. /create/story/ does not exist — Instagram 404s
+   * it and bounces to "/", which the router then sends to the inbox, which is exactly the
+   * "add a story redirects me to inbox" symptom.
+   *
+   * So drive Instagram's own control instead: find it by accessible name and click it, which
+   * opens the real sheet with the photo/video picker. The control still exists in the DOM even
+   * though our CSS hides the native nav — a click dispatched at a hidden element still reaches
+   * React's delegated listener at the document root.
+   *
+   * Names come from Instagram's own PolarisNavigationStrings, EN and FR.
+   */
+  const CREATE_NAMES = /^(new post|nouvelle publication|create|créer|creer|post|publier|new|nouveau)$/i;
+
+  function triggerCreate() {
+    for (const el of document.querySelectorAll('[aria-label]')) {
+      const name = (el.getAttribute('aria-label') || '').trim();
+      if (!CREATE_NAMES.test(name)) continue;
+      const clickable = el.closest('a, button, [role="button"], div[tabindex]') || el;
+      try { clickable.click(); return true; } catch (_) { /* try the next candidate */ }
+    }
+    return false;
+  }
+
   let barRoot = null;
 
   function ensureFallbackBar() {
-    const nav = document.querySelector('[data-igfocus-nav="1"]');
-    const nativeVisible = isReallyVisible(nav);
+    /*
+     * Our bar is now shown EVERYWHERE, and Instagram's own is hidden (see the CSS keyed on
+     * data-igfocus-bar). Swapping between the two meant navigation moved and changed shape
+     * depending on the page, and vanished entirely in the inbox. One consistent bar is both
+     * simpler and the thing that makes this read as an app rather than a patched website.
+     *
+     * The native nav stays in the DOM, just hidden, so captureUsername() can still read your
+     * profile link out of it.
+     */
+    document.documentElement.setAttribute('data-igfocus-bar', '1');
 
     let host = document.getElementById('igfocus-bar');
-    if (nativeVisible) {
-      if (host) { host.remove(); barRoot = null; }
-      document.documentElement.removeAttribute('data-igfocus-bar');
-      return;
-    }
-    document.documentElement.setAttribute('data-igfocus-bar', '1');
     if (host) { syncBarHrefs(); return; }
 
     host = document.createElement('div');
@@ -887,6 +952,14 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
       'a:active{opacity:.5;}' +
       'svg{width:24px;height:24px;}' +
       '</style><nav class="bar">' + items + '</nav>';
+
+    // Story opens Instagram's composer modal; everything else is ordinary navigation.
+    barRoot.addEventListener('click', (e) => {
+      const a = e.target && e.target.closest && e.target.closest('a[data-k]');
+      if (!a || a.dataset.k !== 'story') return;
+      e.preventDefault();
+      if (!triggerCreate()) location.assign('/create/select/');
+    });
 
     syncBarHrefs();
   }
@@ -1027,7 +1100,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
         <label>Reels open as posts <input type="checkbox" data-k="rewriteReelToPost"></label>
         <label>Landing route <input type="text" data-k="fallback"></label>
         <div class="row">
-          <button class="act" data-go="/create/story/">Post a story</button>
+          <button class="act" data-a="story">Post a story</button>
           <button class="act" data-go="/notifications/">Notifications</button>
         </div>
         <div class="dbg" data-dbg>route: —</div>
@@ -1035,7 +1108,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
           <button class="act" data-a="close">Done</button>
         </div>
         <div class="note">"Reels open as posts" is untested — if reels break, turn it off.
-        "Post a story" uses /create/story/, which I could not verify; tell me if it 404s.</div>
+        "Post a story" opens Instagram's own composer.</div>
       </div>
     `;
 
@@ -1071,6 +1144,11 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
     // so these navigate directly rather than depending on its nav chrome existing.
     root.querySelectorAll('[data-go]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (btn.dataset.a === 'story') {
+          sheet.classList.remove('open');
+          if (!triggerCreate()) location.assign('/create/select/');
+          return;
+        }
         sheet.classList.remove('open');
         location.assign(btn.dataset.go);
       });
