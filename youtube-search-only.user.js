@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube: Search Only
 // @namespace    swann.youtube-search-only
-// @version      1.1.0
+// @version      1.1.1
 // @description  Removes YouTube Shorts, every recommendation surface, and ads. Videos are reachable only through YouTube's own search.
 // @author       swann
 // @match        *://*.youtube.com/*
@@ -296,7 +296,16 @@
     'ytd-rich-section-renderer',
     'ytm-rich-grid-renderer',
     'ytm-rich-section-renderer',
-    'ytm-item-section-renderer',
+    //
+    // DO NOT ADD ytm-item-section-renderer HERE. It broke search completely.
+    //
+    // Checked against live payloads: mobile SEARCH is built from
+    // itemSectionRenderer x2 wrapping videoWithContextRenderer x20 — the
+    // results themselves — while mobile HOME contains ZERO of them (home is
+    // singleColumnBrowseResultsRenderer + richGridRenderer). So listing it here
+    // buys nothing on home and hides every search result the moment the route
+    // gate is anything but exact.
+    //
     // topic chip rails at the top of the feed
     '#chips-wrapper',
     'ytd-feed-filter-chip-bar-renderer',
@@ -992,6 +1001,31 @@
     // Same reasoning as sweepHome: derive from the URL, never from the cache.
     let route;
     try { route = classify(location.pathname); } catch (_) { route = 'allow'; }
+
+    /*
+     * Re-assert the CSS route gate on EVERY pass, not just in evaluate().
+     *
+     * This is the fix for "search works on the home page and nowhere else".
+     * evaluate() only runs when a navigation detector fires. YouTube's own
+     * search is an SPA navigation, so if no detector caught it the attribute
+     * stayed at whatever the previous page set — typically "neutralize" from
+     * home — and the home-hiding CSS went on applying to the search results
+     * page. The panel's own search box was unaffected because it does a full
+     * location.href load, which restarts the script with a correct route.
+     *
+     * Writing it here makes the gate self-healing within one animation frame of
+     * any navigation, however that navigation happened and whether or not we
+     * detected it. Setting an attribute to the value it already has is a no-op
+     * in WebKit, so this costs nothing on the overwhelming majority of passes.
+     */
+    try {
+      const el = document.documentElement;
+      if (el && el.getAttribute('data-yso-route') !== route) {
+        el.setAttribute('data-yso-route', route);
+        log('route gate corrected to', route);
+      }
+    } catch (_) {}
+
     if (route === 'neutralize') injectPanel(); else removePanel();
     if (removed !== before) log(`removed ${removed - before} node(s)`);
   }
