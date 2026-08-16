@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube: Search Only
 // @namespace    swann.youtube-search-only
-// @version      1.0.1
+// @version      1.1.0
 // @description  Removes YouTube Shorts, every recommendation surface, and ads. Videos are reachable only through YouTube's own search.
 // @author       swann
 // @match        *://*.youtube.com/*
@@ -305,6 +305,32 @@
   ];
 
   /*
+   * Persistent page chrome to hide on the home route only: the bottom toolbar,
+   * the top logo, and the top search icon. Our replacement panel supplies its
+   * own search box, so none of it earns its space on home.
+   *
+   * CRITICAL: these are CSS-HIDDEN ONLY and must never be added to a sweep.
+   *
+   * YouTube is a single-page app and this chrome is created once, then reused
+   * for the whole session. Removing it on home would take it away permanently —
+   * navigate to a video afterwards and the header, with the search button in
+   * it, would simply not be there any more. Hiding is reversible the instant
+   * the route attribute changes; removal is not.
+   */
+  const HOME_CHROME = [
+    // mobile
+    'ytm-pivot-bar-renderer',        // bottom toolbar
+    'ytm-mobile-topbar-renderer',    // top bar: logo + search icon
+    'ytm-header',
+    '#header-bar',
+    // desktop equivalents
+    'ytd-masthead',
+    '#masthead-container',
+    '#guide',
+    'tp-yt-app-drawer#guide',
+  ];
+
+  /*
    * Ad surfaces. DOM removal only — the actual video-ad suppression happens in
    * section 5b, by pruning YouTube's JSON before the player schedules a break.
    *
@@ -375,8 +401,12 @@
    */
   const PROTECTED = [
     'ytd-search', 'ytm-search', '#movie_player', '.html5-video-player',
-    'ytd-comments', 'ytm-comment-section-renderer', 'ytd-searchbox',
-    '#search-input', '.searchbox',
+    'ytd-comments', 'ytm-comment-section-renderer',
+    // Search UI, desktop and mobile. The mobile spellings matter: an iPhone
+    // gets m.youtube.com, so the ytd- names alone protect nothing there.
+    'ytd-searchbox', 'ytm-searchbox', '#search-input', '.searchbox',
+    '#searchbox', 'ytm-search-box-renderer', 'input[name="search_query"]',
+    'ytm-mobile-topbar-renderer', 'ytm-header',
   ];
 
   /* ==========================================================================
@@ -439,6 +469,14 @@
       html[data-yso-route="neutralize"] :is(${HOME_SELECTORS.join(',')}):not(:has(.yso-panel)) {
         display: none !important;
       }
+
+      /* Persistent chrome — hidden on home, never removed. See HOME_CHROME. */
+      html[data-yso-route="neutralize"] :is(${HOME_CHROME.join(',')}) {
+        display: none !important;
+      }
+
+      /* With the top bar gone the panel sits too high; give it back the space. */
+      html[data-yso-route="neutralize"] .yso-panel { margin-top: 18vh; }
       ` : ''}
 
       /* The replacement search panel. */
@@ -630,7 +668,18 @@
    * from the same ytd-rich-grid-renderer and is deliberately kept.
    */
   function sweepHome(root) {
-    if (!CONFIG.neutralizeHome || disposition !== 'neutralize') return;
+    if (!CONFIG.neutralizeHome) return;
+
+    // Re-derive the route from the URL instead of trusting the cached
+    // `disposition`. That cache is only refreshed by the navigation detectors,
+    // and a MutationObserver pass can fire after YouTube has swapped the DOM to
+    // a watch page but before any detector has run — at which point a stale
+    // "neutralize" would remove ytm-item-section-renderer nodes on the WATCH
+    // page. Removal is permanent, so a stale read here does lasting damage.
+    // Reading location.pathname is free and cannot be stale.
+    let route;
+    try { route = classify(location.pathname); } catch (_) { return; }
+    if (route !== 'neutralize') return;
     for (const sel of HOME_SELECTORS) {
       let nodes;
       try { nodes = root.querySelectorAll(sel); } catch (_) { continue; }
@@ -940,7 +989,10 @@
     skipVideoAd();
     undoAdblockEnforcement();
 
-    if (disposition === 'neutralize') injectPanel(); else removePanel();
+    // Same reasoning as sweepHome: derive from the URL, never from the cache.
+    let route;
+    try { route = classify(location.pathname); } catch (_) { route = 'allow'; }
+    if (route === 'neutralize') injectPanel(); else removePanel();
     if (removed !== before) log(`removed ${removed - before} node(s)`);
   }
 
@@ -983,8 +1035,17 @@
   function onMaybeNavigated() {
     if (location.href === lastHref) return;
     lastHref = location.href;
-    evaluate();
-    burst();
+    // Must never throw. This runs synchronously inside our history.pushState
+    // wrapper, so an exception here would propagate out of pushState and into
+    // YouTube's router mid-navigation — which looks to the user like the site
+    // simply stopped responding to clicks (submitting a search does nothing,
+    // tapping a video does nothing).
+    try {
+      evaluate();
+      burst();
+    } catch (err) {
+      console.warn('[yt-search-only] navigation handler failed', err);
+    }
   }
 
   // (a) YouTube's own events. Names differ desktop vs mobile and have changed
