@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      2.1.0
+// @version      2.2.0
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v2.1.0 loaded — context:',
+  console.info('[IG Focus] v2.2.0 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -91,6 +91,8 @@
     'p', 'reel', 'reels', 'explore', 'direct', 'stories', 'accounts', 'about', 'developer',
     'legal', 'privacy', 'terms', 'api', 'graphql', 'ajax', 'challenge', 'oauth', 'session',
     'emails', 'push', 'web', 'your_activity', 'archive', 'settings', 'saved', 'notifications',
+    'create',   // NOT a real route: /create/ resolves to the PROFILE of a user named "create"
+
     'tv', 'igtv', 's', 'sharer', 'help', 'press', 'blog', 'business', 'creators', 'security',
     'directory', 'topics', 'locations', 'nametag', 'lite', 'download', 'qr', 'invites',
     'hashtag', 'explore_locations', 'igtv_series', 'reels_audio', 'ads', 'imgur',
@@ -124,9 +126,6 @@
     // Notifications — reachable on request. Distraction-y, so the nav entry is toggleable,
     // but the ROUTE is always allowed so the toggle can never strand you.
     if (head === 'notifications') return { verdict: 'allow', why: 'notifications' };
-
-    // Posting: the create/story composer. Publishing is not the problem this tool solves.
-    if (head === 'create') return { verdict: 'allow', why: 'create / post a story' };
 
     /*
      * /explore/ is ALLOWED, which looks wrong but isn't. On mobile the search button is the
@@ -317,7 +316,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '2.1.0';
+  const VERSION = '2.2.0';
   let dbgEl = null;
 
   /*
@@ -359,7 +358,9 @@
         'injected: ' + document.querySelectorAll('[data-igf-item]').length + '/2' +
         '  bar: ' + (document.getElementById('igfocus-bar') ? 'shown' : 'hidden') +
         '  user: ' + (settings.username || 'unknown') + '\n' +
-        'labels: ' + sampleActionLabels();
+        'labels: ' + sampleActionLabels() + '\n' +
+        'reel: ' + (reelDiag || 'no scroller seen') +
+        '  videos: ' + document.querySelectorAll('video').length;
     } catch (e) {
       dbgEl.textContent = 'v' + VERSION + '\ndebug unavailable: ' + e;
     }
@@ -443,7 +444,8 @@
 
   let scrollLocked = false;
   let snapLocked = 0;
-  let lastSnapSeen = 0;   // hysteresis: see the lock decision in lockSnapScrollers()
+  let lastSnapSeen = 0;
+  let reelDiag = '';   // hysteresis: see the lock decision in lockSnapScrollers()
 
   const blockScrollEvent = (e) => { e.preventDefault(); e.stopPropagation(); };
   const blockScrollKey = (e) => {
@@ -556,21 +558,49 @@
 
   function lockSnapScrollers() {
     snapLocked = 0;
+    reelDiag = '';
+    const vh = window.innerHeight || 0;
     const videos = document.querySelectorAll('video');
+
     for (const v of videos) {
+      let vr;
+      try { vr = v.getBoundingClientRect(); } catch (_) { continue; }
+
+      /*
+       * Is this a full-screen player, or a video inline in a DM thread? A reel fills the
+       * viewport; a video in a conversation is a small bubble. This distinction is what lets
+       * the second detection path below run without breaking scrolling in messages.
+       */
+      const fullBleed = vh > 0 && vr.height >= vh * 0.6;
+
       let el = v.parentElement;
-      for (let i = 0; i < 10 && el && el !== document.body; i++) {
+      for (let i = 0; i < 12 && el && el !== document.body; i++) {
         let cs;
         try { cs = getComputedStyle(el); } catch (_) { break; }
+
         /*
-         * VERTICAL snap only. Carousels (multi-image posts) use horizontal scroll-snap, and
-         * those must keep working — swiping between images is a feature the user asked for by
-         * name. Reel-to-reel advancing is always vertical, so keying on the axis separates the
-         * two cleanly: "y mandatory" / "block proximity" are ours, "x mandatory" is not.
+         * TWO detection paths, because the snap-only one has evidently been finding nothing:
+         *
+         * (a) VERTICAL scroll-snap. Carousels snap HORIZONTALLY and must keep working, so the
+         *     axis check separates them: "y mandatory" is ours, "x mandatory" is not.
+         * (b) Any real vertical scroller wrapping a full-screen video. Instagram may drive the
+         *     reel feed with a virtualised list and touch handlers rather than CSS snap, in
+         *     which case (a) matches nothing at all — which would explain why every previous
+         *     attempt failed silently.
          */
         const snapType = cs.scrollSnapType || 'none';
-        const snaps = snapType !== 'none' && /\b(y|block|both)\b/.test(snapType);
-        if (snaps) {
+        const vSnap = snapType !== 'none' && /\b(y|block|both)\b/.test(snapType);
+        const scrolls = (cs.overflowY === 'auto' || cs.overflowY === 'scroll') &&
+                        el.scrollHeight > el.clientHeight + 50;
+        const isReelScroller = vSnap || (fullBleed && scrolls);
+
+        // Record what we saw, so a failure is diagnosable from the phone.
+        if (!reelDiag && (vSnap || scrolls)) {
+          reelDiag = (fullBleed ? 'full' : 'small') + ' snap=' + snapType +
+                     ' ovf=' + cs.overflowY + ' sh/ch=' + el.scrollHeight + '/' + el.clientHeight;
+        }
+
+        if (isReelScroller) {
           /*
            * Re-applied on EVERY sweep, deliberately. A one-shot guard here meant the first
            * swipe was blocked and later ones were not: Instagram virtualises the reel list, so
@@ -737,7 +767,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
    */
   // Nav destinations that must survive no matter what. Search is /explore/ on mobile.
   const PROTECTED_NAV = 'a[href="/explore/"], a[href^="/direct"], a[href^="/explore/search"], ' +
-                        'a[href="/notifications/"], a[href^="/create/"]';
+                        'a[href="/notifications/"]';
 
   function hideNavItemFor(anchor) {
     let el = anchor;
@@ -870,7 +900,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
   const INJECT = [
     { key: 'notifications', href: '/notifications/', label: 'Notifications',
       path: 'M16.792 3.904A4.989 4.989 0 0 1 21.5 9.122c0 3.072-2.652 4.959-5.197 7.222-2.512 2.243-3.865 3.469-4.303 3.752-.477-.309-2.143-1.823-4.303-3.752C5.152 14.081 2.5 12.194 2.5 9.122a4.989 4.989 0 0 1 4.708-5.218 4.21 4.21 0 0 1 3.675 1.941c.84 1.175.98 1.763 1.12 1.763s.278-.588 1.11-1.766a4.17 4.17 0 0 1 3.679-1.938m0-2a6.04 6.04 0 0 0-4.797 2.127 6.052 6.052 0 0 0-4.787-2.127A6.985 6.985 0 0 0 .5 9.122c0 3.61 2.55 5.827 5.015 7.97.283.246.569.494.853.747l1.027.918a44.998 44.998 0 0 0 3.518 3.018 2 2 0 0 0 2.174 0 45.263 45.263 0 0 0 3.626-3.115l.922-.824c.293-.26.59-.519.885-.774 2.334-2.025 4.98-4.32 4.98-7.94a6.985 6.985 0 0 0-6.708-7.218Z' },
-    { key: 'story', href: '/create/select/', label: 'Post a story',
+    { key: 'story', href: '#', label: 'Post a story',
       path: 'M2 12h20M12 2v20' },
   ];
 
@@ -982,6 +1012,17 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
     return false;
   }
 
+  function notifyNoComposer() {
+    console.warn('[IG Focus] no create control found in the DOM');
+    const t = document.createElement('div');
+    t.textContent = 'Story composer not available on mobile web';
+    t.style.cssText = 'position:fixed;left:50%;bottom:84px;transform:translateX(-50%);' +
+      'z-index:2147483600;background:#222;color:#fff;padding:10px 14px;border-radius:10px;' +
+      'font:14px -apple-system,system-ui,sans-serif;max-width:80vw;text-align:center;';
+    document.body.appendChild(t);
+    setTimeout(() => t.remove(), 2600);
+  }
+
   let barRoot = null;
 
   function ensureFallbackBar() {
@@ -1028,7 +1069,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
       const a = e.target && e.target.closest && e.target.closest('a[data-k]');
       if (!a || a.dataset.k !== 'story') return;
       e.preventDefault();
-      if (!triggerCreate()) location.assign('/create/select/');
+      if (!triggerCreate()) notifyNoComposer();
     });
 
     syncBarHrefs();
@@ -1216,7 +1257,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
       btn.addEventListener('click', () => {
         if (btn.dataset.a === 'story') {
           sheet.classList.remove('open');
-          if (!triggerCreate()) location.assign('/create/select/');
+          if (!triggerCreate()) notifyNoComposer();
           return;
         }
         sheet.classList.remove('open');
