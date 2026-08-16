@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube: Search Only
 // @namespace    swann.youtube-search-only
-// @version      1.5.0
+// @version      1.5.1
 // @description  Removes YouTube Shorts, recommendations, comments and ads. Videos are reachable only through YouTube's own search.
 // @author       swann
 // @match        *://*.youtube.com/*
@@ -381,6 +381,40 @@
     'comment-teaser-carousel-item-view-model',
     'ytm-comment-teaser-carousel-item-view-model',
     '.comments-entry-point-teaser',
+    //
+    // The clickable "Comments 3.3K" row on mobile. Confirmed from the live
+    // payload: it is NOT a comments entry-point renderer, it is the video
+    // metadata carousel —
+    //   videoMetadataCarouselViewModel
+    //     carouselTitles: [ carouselTitleViewModel {title:"Comments",
+    //                       subtitle:"2.4M", teaserType:WATCH_UI_TEASER_TYPE_COMMENT} ]
+    //     carouselItems:  [ commentTeaserCarouselItemViewModel -> onTap ->
+    //                       showEngagementPanelEndpoint engagement-panel-comments-section ]
+    // The title is a SIBLING of the item, not a descendant, which is why hiding
+    // the teaser left the row behind.
+    //
+    // Scoped with :has() to carousels that actually contain a comment teaser,
+    // rather than hiding every metadata carousel. Note :has() matches on DOM
+    // structure, so it still works even though the teaser is already
+    // display:none from the rule above.
+    //
+    // ASSUMPTION, stated so it is easy to revisit: on the page inspected this
+    // carousel held exactly one title and one item, both comments. If a video
+    // ever ships a carousel mixing comments WITH something worth keeping, swap
+    // these two rules for the descendant form, which hides only the title row:
+    //   video-metadata-carousel-view-model:has(comment-teaser-carousel-item-view-model) carousel-title-view-model
+    //
+    'video-metadata-carousel-view-model:has(comment-teaser-carousel-item-view-model)',
+    'video-metadata-carousel-view-model:has(ytm-comment-teaser-carousel-item-view-model)',
+    'ytm-video-metadata-carousel-view-model:has(comment-teaser-carousel-item-view-model)',
+    'ytm-video-metadata-carousel-view-model:has(ytm-comment-teaser-carousel-item-view-model)',
+    // Accessibility-text fallback, from rightChevronA11yText "Show comments".
+    // Scoped to the carousel so it cannot match unrelated controls.
+    'video-metadata-carousel-view-model:has([aria-label*="Show comments" i])',
+    'ytm-video-metadata-carousel-view-model:has([aria-label*="Show comments" i])',
+    // And the title element itself, for the case where the carousel tag differs
+    // from both spellings above but the title is still reachable.
+    'carousel-title-view-model:has([aria-label*="Show comments" i])',
     // the engagement panel that hosts the section, both platforms. Keyed on the
     // comments identifier only — never the panel element itself.
     '[target-id="engagement-panel-comments-section"]',
@@ -694,7 +728,7 @@
     return removed;
   }
 
-  const VERSION = '1.5.0';
+  const VERSION = '1.5.1';
   let dbgEl = null;
 
   function ensureDebugPanel() {
