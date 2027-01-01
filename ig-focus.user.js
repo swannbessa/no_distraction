@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      3.4.0
+// @version      3.5.0
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v3.4.0 loaded — context:',
+  console.info('[IG Focus] v3.5.0 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -57,6 +57,7 @@
     fallback: '/direct/inbox/',
     hideNotifications: false,  // reachable by default; toggle in the panel to hide
     hideMoreMenu: false,       // keep it — settings/logout live behind it
+    hideNotes: true,           // the Notes tray (avatars + songs + short notes) atop the inbox
     allowExploreSearch: true,  // the search results page lives under /explore/search/
     username: '',              // learned from the native nav; used for the Profile button
     rewriteReelToPost: false,
@@ -417,7 +418,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '3.4.0';
+  const VERSION = '3.5.0';
   let dbgEl = null;
 
   /*
@@ -493,7 +494,8 @@
         '  compose: ' + (composeActive() ? 'ON' : 'off') +
         '  navTagged: ' + document.querySelectorAll('[data-igfocus-nav]').length + '\n' +
         'logged in: ' + (loggedIn() ? 'yes' : 'NO (router paused)') +
-        '  text: ' + (settings.textScale || 100) + '%\n' +
+        '  text: ' + (settings.textScale || 100) + '%' +
+        '  notes hidden: ' + notesHidden + '\n' +
         'reel: ' + (reelDiag || 'no scroller seen') +
         '  videos: ' + document.querySelectorAll('video').length;
     } catch (e) {
@@ -1409,9 +1411,95 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
     }
   }
 
+  /*
+   * The NOTES TRAY at the top of the inbox: a horizontal row of avatars (yours first) with
+   * a speech bubble holding a short note or the song someone is playing. No stable href or
+   * locale-proof label marks it, so it is found STRUCTURALLY: the horizontally scrollable
+   * container, above the first conversation row, that holds several avatar images and no
+   * conversation link. A localized-text probe ("Your note" / "Votre note") backs it up.
+   *
+   * SAFETY: never hide anything that contains a conversation link or a text field, or that
+   * is taller than a third of the screen — getting it wrong must never cost the inbox itself.
+   */
+  const NOTE_TEXT = /^(your note|votre note|ta note|note\.{0,3}|notes)$/i;
+  let notesHidden = 0;
+  let notesLastScan = 0;
+  let notesRetry = 0;
+
+  function notesSafeToHide(el, vh) {
+    if (!el || el === document.body || el === document.documentElement) return false;
+    if (el.querySelector('a[href^="/direct/t/"], input, textarea, [contenteditable="true"]')) return false;
+    let r;
+    try { r = el.getBoundingClientRect(); } catch (_) { return false; }
+    return r.height > 0 && r.height < vh * 0.34;
+  }
+
+  function hideNotesTray() {
+    notesHidden = document.querySelectorAll('[data-igf-notes]').length;
+    const onInbox = INBOX_ROOT_RE.test(normalize(location.pathname));
+    if (!settings.hideNotes || !onInbox) {
+      document.querySelectorAll('[data-igf-notes]').forEach((el) => {
+        delete el.dataset.igfNotes;
+        el.style.removeProperty('display');
+      });
+      notesHidden = 0;
+      return;
+    }
+    if (notesHidden) return;   // already found; Instagram re-renders are caught next sweep
+    // The search below walks every image/text node; on a phone, at most once a second.
+    const now = Date.now();
+    if (now - notesLastScan < 1000) {
+      if (!notesRetry) notesRetry = setTimeout(() => { notesRetry = 0; scheduleCosmetics(); }, 1000);
+      return;
+    }
+    notesLastScan = now;
+
+    const vh = window.innerHeight || 0;
+    const firstRow = document.querySelector('a[href^="/direct/t/"]');
+    if (!firstRow || !vh) return;
+    let rowTop;
+    try { rowTop = firstRow.getBoundingClientRect().top; } catch (_) { return; }
+
+    const mark = (el) => {
+      el.dataset.igfNotes = '1';
+      el.style.setProperty('display', 'none', 'important');
+      notesHidden++;
+    };
+
+    // 1. Structural: a horizontal scroller of avatars above the conversation list.
+    for (const img of document.querySelectorAll('img')) {
+      let ir;
+      try { ir = img.getBoundingClientRect(); } catch (_) { continue; }
+      if (ir.height === 0 || ir.bottom > rowTop) continue;
+      let el = img.parentElement;
+      for (let i = 0; i < 10 && el && el !== document.body; i++) {
+        let ox = '';
+        try { ox = getComputedStyle(el).overflowX; } catch (_) {}
+        if ((ox === 'auto' || ox === 'scroll') && el.querySelectorAll('img').length >= 2) {
+          if (notesSafeToHide(el, vh)) { mark(el); return; }
+          break;
+        }
+        el = el.parentElement;
+      }
+    }
+
+    // 2. Text probe: the "Your note" caption under your own avatar. Climb to the widest
+    //    ancestor that is still safe — that is the whole row, not just your bubble.
+    for (const el of document.querySelectorAll('span, div')) {
+      if (el.children.length || !NOTE_TEXT.test((el.textContent || '').trim())) continue;
+      let best = null, cur = el.parentElement;
+      for (let i = 0; i < 10 && cur && notesSafeToHide(cur, vh); i++) {
+        best = cur;
+        cur = cur.parentElement;
+      }
+      if (best && best.querySelectorAll('img').length >= 1) { mark(best); return; }
+    }
+  }
+
   function sweep() {
     tagNavContainer();
     hideBackControls();
+    hideNotesTray();
     reelSweep();
     injectNavItems();
     captureUsername();
@@ -1533,6 +1621,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
         <h2>IG Focus</h2>
         <label>Hide notifications <input type="checkbox" data-k="hideNotifications"></label>
         <label>Hide More menu <input type="checkbox" data-k="hideMoreMenu"></label>
+        <label>Hide notes (inbox) <input type="checkbox" data-k="hideNotes"></label>
         <label>Allow search <input type="checkbox" data-k="allowExploreSearch"></label>
         <label>Reels open as posts <input type="checkbox" data-k="rewriteReelToPost"></label>
         <label>Landing route <input type="text" data-k="fallback"></label>
