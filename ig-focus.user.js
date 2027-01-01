@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      3.10.0
+// @version      3.11.0
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v3.10.0 loaded — context:',
+  console.info('[IG Focus] v3.11.0 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -452,7 +452,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '3.10.0';
+  const VERSION = '3.11.0';
   let dbgEl = null;
 
   /*
@@ -524,6 +524,7 @@
         '  user: ' + (settings.username || 'unknown') + '\n' +
         'labels: ' + sampleActionLabels() + '\n' +
         'top: ' + topControls() + '\n' +
+        'last story try: ' + (sessionStorage.getItem('igfocus:storyDiag') || '—') + '\n' +
         'create: ' + (findCreateControl() ? 'found' : 'NOT FOUND') +
         '  compose: ' + (composeActive() ? 'ON' : 'off') +
         '  navTagged: ' + document.querySelectorAll('[data-igfocus-nav]').length + '\n' +
@@ -831,14 +832,23 @@
     const tick = () => {
       if (!composeActive()) return;
       if (openCreateMenu()) {
+        try {
+          sessionStorage.setItem('igfocus:storyDiag', new Date().toLocaleTimeString() +
+            ' clicked: ' + (findCreateControl()?.getAttribute('aria-label') || 'svg title match'));
+        } catch (_) {}
         toast('Choose "Story"');
         // Deliberately do NOT exitCompose() here. The composer is a modal rendered ON "/", so
         // closing the window mid-flow makes the router redirect to the inbox and take the
         // composer with it — which is exactly what happened after picking a photo.
         return;
       }
-      if (++tries > 25) {       // ~5s
-        toast('Could not open the composer');
+      if (++tries > 40) {       // ~8s
+        // Record what WAS up there, so the IF panel can show it after the redirect.
+        try {
+          sessionStorage.setItem('igfocus:storyDiag',
+            new Date().toLocaleTimeString() + ' no create button. top: ' + topControls());
+        } catch (_) {}
+        toast('Instagram did not show its + here — open the IF panel and screenshot it');
         exitCompose();
         return;
       }
@@ -1241,43 +1251,51 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
    * and a synthetic click fired from a timer or observer callback after our own handler has
    * returned would lose it, leaving the picker silently never appearing.
    */
+  /*
+   * STRICT matching (v3.11). The old list accepted "new", "nouveau", "post", "add", "+" … and
+   * a "whatever sits next to the heart" fallback, so on every page it grabbed SOME control —
+   * a different one each time — clicked it, and navigated somewhere random. Now a candidate
+   * must (1) carry an unambiguous create name, (2) sit in the top header strip, (3) be
+   * visible, and (4) not be a link to some other page.
+   */
   const CREATE_NAMES =
-    /^(\+|new post|nouvelle publication|create|créer|creer|new|nouveau|publier|post|story|add|ajouter|nouvelle|new post or story|publication)$/i;
+    /^(nouvelle publication|new post|cr[ée]er|create|new post or story|nouvelle publication ou story|publication ou story|post or story)$/i;
 
   const CLICKABLE = 'a, button, [role="button"], div[tabindex], [role="link"]';
 
+  function createCandidateOk(el) {
+    if (!el) return false;
+    // Inside Instagram's own bottom bar (hidden by us, replaced by ours): a click on a hidden
+    // element still reaches React's root listener, and the name check already passed.
+    if (el.closest && el.closest('[data-igfocus-nav="1"]')) return true;
+    let r;
+    try { r = el.getBoundingClientRect(); } catch (_) { return false; }
+    const vh = window.innerHeight || 0;
+    if (r.width === 0 || r.height === 0) return false;       // hidden
+    if (vh && r.top > vh * 0.2) return false;                 // not in the header strip
+    const a = el.closest('a[href]');
+    if (a) {
+      const h = a.getAttribute('href') || '';
+      if (h && h !== '#' && !h.startsWith('/create')) return false;   // a link elsewhere
+    }
+    return true;
+  }
+
   function findCreateControl() {
-    // 1. By accessible name, EN and FR.
     for (const el of document.querySelectorAll('[aria-label]')) {
       const n = (el.getAttribute('aria-label') || '').trim();
       if (n && CREATE_NAMES.test(n)) {
-        return el.closest(CLICKABLE) || el;
+        const c = el.closest(CLICKABLE) || el;
+        if (createCandidateOk(c)) return c;
       }
     }
-
-    /*
-     * 2. By the SVG's <title> child. Instagram labels many icons this way rather than with
-     *    aria-label — community filter lists match them with title:has-text(...). Searching only
-     *    aria-label was very likely why this returned null.
-     */
+    // Instagram labels many icons with an SVG <title> instead of aria-label.
     for (const t of document.querySelectorAll('svg title')) {
       const n = (t.textContent || '').trim();
       if (n && CREATE_NAMES.test(n)) {
         const svg = t.closest('svg');
-        return (svg && svg.closest(CLICKABLE)) || svg;
-      }
-    }
-    // 2. Structural fallback: it sits beside the notifications heart in the header. Find the
-    //    heart, walk to its row, and take the sibling control that is not a known link.
-    const heart = document.querySelector('a[href="/notifications/"]');
-    if (heart) {
-      const row = heart.parentElement && heart.parentElement.parentElement;
-      if (row) {
-        for (const cand of row.querySelectorAll('button, [role="button"], div[tabindex]')) {
-          if (cand.closest('a[href]')) continue;      // skip real links
-          if (cand.contains(heart)) continue;
-          return cand;
-        }
+        const c = (svg && svg.closest(CLICKABLE)) || svg;
+        if (createCandidateOk(c)) return c;
       }
     }
     return null;
@@ -1584,7 +1602,8 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
        * anywhere we have not verified.
        */
       e.preventDefault();
-      if (openCreateMenu()) {
+      // Only on the (stripped) home page does Instagram's phone layout have its +.
+      if (segments(normalize(location.pathname)).length === 0 && openCreateMenu()) {
         toast('Choose "Story" in the menu');
         return;
       }
@@ -1596,7 +1615,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
        */
       enterCompose();
       toast('Opening the composer…');
-      location.assign('/create/story/');
+      location.assign('/');
     });
 
     syncBarHrefs();
@@ -1925,10 +1944,12 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
       storyLink.addEventListener('click', (e) => {
         e.preventDefault();
         sheet.classList.remove('open');
-        if (openCreateMenu()) { toast('Choose "Story" in the menu'); return; }
+        if (segments(normalize(location.pathname)).length === 0 && openCreateMenu()) {
+          toast('Choose "Story" in the menu'); return;
+        }
         enterCompose();
         toast('Opening the composer…');
-        location.assign('/create/story/');
+        location.assign('/');
       });
     }
     dbgEl = root.querySelector('[data-dbg]');
