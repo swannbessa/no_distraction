@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      3.5.1
+// @version      3.5.2
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v3.5.1 loaded — context:',
+  console.info('[IG Focus] v3.5.2 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -418,7 +418,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '3.5.1';
+  const VERSION = '3.5.2';
   let dbgEl = null;
 
   /*
@@ -952,6 +952,18 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
              '{ -webkit-text-size-adjust: ' + scale + '% !important; ' +
              'text-size-adjust: ' + scale + '% !important; }\n';
     }
+    /*
+     * The message box is a form control (textarea or contenteditable). Text-size-adjust does
+     * not reliably reach those, so give it an explicit size: always at least 18px, and scaled
+     * further with the chat text size. Anything under 16px also makes iOS zoom the whole page
+     * in whenever the box is focused, so this removes that jump too.
+     */
+    const boxPx = Math.max(18, Math.round(16 * (scale >= 50 && scale <= 300 ? scale : 100) / 100));
+    css += 'html[data-igfocus-thread="1"] textarea, ' +
+           'html[data-igfocus-thread="1"] [contenteditable="true"], ' +
+           'html[data-igfocus-thread="1"] [role="textbox"], ' +
+           'html[data-igfocus-thread="1"] [role="textbox"] * ' +
+           '{ font-size: ' + boxPx + 'px !important; line-height: 1.35 !important; }\n';
 
     if (!styleEl) {
       styleEl = document.createElement('style');
