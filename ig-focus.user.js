@@ -9,8 +9,8 @@
 // @run-at       document-start
 // @inject-into  content
 // @grant        none
-// @updateURL   https://raw.githubusercontent.com/bessa75/no_distraction/main/ig-focus.meta.js
-// @downloadURL https://raw.githubusercontent.com/bessa75/no_distraction/main/ig-focus.user.js
+// @updateURL   https://raw.githubusercontent.com/swannbessa/no_distraction/main/ig-focus.meta.js
+// @downloadURL https://raw.githubusercontent.com/swannbessa/no_distraction/main/ig-focus.user.js
 // ==/UserScript==
 
 /*
