@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      3.5.0
+// @version      3.5.1
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v3.5.0 loaded — context:',
+  console.info('[IG Focus] v3.5.1 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -61,7 +61,7 @@
     allowExploreSearch: true,  // the search results page lives under /explore/search/
     username: '',              // learned from the native nav; used for the Profile button
     rewriteReelToPost: false,
-    textScale: 100,            // % — enlarges Instagram's text (messages included) on iPhone  // UNVERIFIED: /p/<code>/ may render a reel without the infinite feed. Test before enabling.
+    textScale: 100,            // % — enlarges text INSIDE a conversation only; the inbox stays as is  // UNVERIFIED: /p/<code>/ may render a reel without the infinite feed. Test before enabling.
   };
 
   function loadSettings() {
@@ -418,7 +418,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '3.5.0';
+  const VERSION = '3.5.1';
   let dbgEl = null;
 
   /*
@@ -517,7 +517,15 @@
     else if (seg[0] === 'p') kind = 'post';
     else if (seg[0] === 'explore') kind = 'search';
     else if (seg.length >= 1 && !RESERVED.has(seg[0].toLowerCase())) kind = 'profile';
-    try { document.documentElement.setAttribute('data-igfocus', kind); } catch (_) {}
+    try {
+      document.documentElement.setAttribute('data-igfocus', kind);
+      // Separate flag for "inside a conversation" — the chat text size keys on it.
+      if (seg[0] === 'direct' && seg[1] === 't') {
+        document.documentElement.setAttribute('data-igfocus-thread', '1');
+      } else {
+        document.documentElement.removeAttribute('data-igfocus-thread');
+      }
+    } catch (_) {}
   }
 
   // ── Navigation detection ──
@@ -939,7 +947,9 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
     // zoom, which would break Instagram's fixed-position headers and our own bar).
     const scale = Math.round(Number(settings.textScale) || 100);
     if (scale !== 100 && scale >= 50 && scale <= 300) {
-      css += 'html, body { -webkit-text-size-adjust: ' + scale + '% !important; ' +
+      // Scoped to an open conversation: the inbox list keeps Instagram's normal size.
+      css += 'html[data-igfocus-thread="1"], html[data-igfocus-thread="1"] body ' +
+             '{ -webkit-text-size-adjust: ' + scale + '% !important; ' +
              'text-size-adjust: ' + scale + '% !important; }\n';
     }
 
@@ -1625,7 +1635,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
         <label>Allow search <input type="checkbox" data-k="allowExploreSearch"></label>
         <label>Reels open as posts <input type="checkbox" data-k="rewriteReelToPost"></label>
         <label>Landing route <input type="text" data-k="fallback"></label>
-        <label>Text size % <input type="text" inputmode="numeric" data-k="textScale"></label>
+        <label>Chat text size % <input type="text" inputmode="numeric" data-k="textScale"></label>
         <div class="row">
           <a class="act" data-story-link>Story camera</a>
           <button class="act" data-go="/notifications/">Notifications</button>
