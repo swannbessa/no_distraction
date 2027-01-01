@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      3.9.0
+// @version      3.10.0
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v3.9.0 loaded — context:',
+  console.info('[IG Focus] v3.10.0 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -57,22 +57,36 @@
     fallback: '/direct/inbox/',
     hideNotifications: false,  // reachable by default; toggle in the panel to hide
     hideMoreMenu: false,       // keep it — settings/logout live behind it
-    hideNotes: true,           // the Notes tray (avatars + songs + short notes) atop the inbox
+    hideNotes: true,
+    settingsRev: 2,           // the Notes tray (avatars + songs + short notes) atop the inbox
     allowExploreSearch: true,  // the search results page lives under /explore/search/
     username: '',              // learned from the native nav; used for the Profile button
     rewriteReelToPost: false,  // UNVERIFIED: /p/<code>/ may render a reel without the infinite feed. Test before enabling.
     // % — enlarges text INSIDE a conversation only; the inbox stays as is. New key (was
     // textScale, default 100): phones had already saved 100, which would mask the new default.
-    chatTextScale: 300,
+    chatTextScale: 150,
     inboxTextScale: 100,       // % — extra text-only boost on the inbox (the zoom below already enlarges)
-    pageZoom: 180,             // % — scales every page (inbox, search, profiles, notifications…) like the app: ~7 rows on screen
+    pageZoom: 100,             // % — optional extra scale for every page; 100 = same size as the app (when Safari is at 100%)
   };
 
   function loadSettings() {
     try {
       const raw = localStorage.getItem(LS_KEY);
       if (!raw) return { ...DEFAULTS };
-      return { ...DEFAULTS, ...JSON.parse(raw) };
+      const saved = JSON.parse(raw);
+      /*
+       * Rev 2: the 300% chat text / 180% page scale of v3.6-3.9 were tuned while Safari was
+       * zoomed out to ~50% on instagram.com. At Safari 100% they are twice too big, so reset
+       * the sizes once to the new defaults (everything else the user set is kept).
+       */
+      if ((saved.settingsRev || 0) < 2) {
+        delete saved.chatTextScale;
+        delete saved.pageZoom;
+        delete saved.inboxTextScale;
+        saved.settingsRev = 2;
+        try { localStorage.setItem(LS_KEY, JSON.stringify({ ...DEFAULTS, ...saved })); } catch (_) {}
+      }
+      return { ...DEFAULTS, ...saved };
     } catch (_) {
       return { ...DEFAULTS };
     }
@@ -438,7 +452,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '3.9.0';
+  const VERSION = '3.10.0';
   let dbgEl = null;
 
   /*
@@ -513,6 +527,8 @@
         'create: ' + (findCreateControl() ? 'found' : 'NOT FOUND') +
         '  compose: ' + (composeActive() ? 'ON' : 'off') +
         '  navTagged: ' + document.querySelectorAll('[data-igfocus-nav]').length + '\n' +
+        'safari zoom: ~' + Math.round(safariZoomRatio() * 100) + '%  (innerWidth ' +
+        window.innerWidth + ', screen ' + Math.min(screen.width, screen.height) + ')\n' +
         'logged in: ' + (loggedIn() ? 'yes' : 'NO (router paused)') +
         '  text: ' + (settings.chatTextScale || 100) + '%' +
         '  notes hidden: ' + notesHidden +
@@ -929,7 +945,7 @@ html[data-igfocus="reel"] button[aria-label="Précédent"] { display: none !impo
 
 /* Our bar replaces Instagram's entirely, so hide theirs and keep content clear of ours. */
 html[data-igfocus-bar="1"] [data-igfocus-nav="1"] { display: none !important; }
-html[data-igfocus-bar="1"] body { padding-bottom: 62px !important; }
+html[data-igfocus-bar="1"] body { padding-bottom: calc(90px + env(safe-area-inset-bottom)) !important; }
 
 /* COMPOSE MODE: keep the header (which holds the + create button) and hide everything else.
    Posts are <article> elements; the stories tray and suggestion rails live in main/section. */
@@ -1431,10 +1447,45 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
    *
    * Names come from Instagram's own PolarisNavigationStrings, EN and FR.
    */
+  /*
+   * SAFARI ZOOM CHECK. Screenshots showed Instagram's TABLET layout (icon rail down the left,
+   * no search field on Explore, half-size text) on an iPhone: Safari's per-site page zoom was
+   * at ~50%, so the page believed the screen was ~800px wide. No CSS can undo that — the layout
+   * decision is Instagram's — so detect it and tell the user how to fix it, once per session.
+   * In portrait at 100% zoom, innerWidth ~= the narrow side of the screen.
+   */
+  function safariZoomRatio() {
+    try {
+      const narrow = Math.min(screen.width, screen.height);
+      if (!narrow || !window.innerWidth) return 1;
+      if (window.innerHeight < window.innerWidth) return 1;   // landscape: skip
+      return narrow / window.innerWidth;                         // ~0.5 when zoomed to 50%
+    } catch (_) { return 1; }
+  }
+
+  function checkSafariZoom() {
+    const r = safariZoomRatio();
+    if (r > 0.87) return;
+    try {
+      if (sessionStorage.getItem('igfocus:zoomWarned')) return;
+      sessionStorage.setItem('igfocus:zoomWarned', '1');
+    } catch (_) {}
+    const pct = Math.round(r * 100);
+    const t = document.createElement('div');
+    t.textContent = 'Safari is zoomed out to about ' + pct + '% on Instagram, so it shows the tablet ' +
+      'layout with tiny text. Tap the page menu left of the address (or aA), then tap the big A ' +
+      'until it reads 100%. Tap to close.';
+    t.style.cssText = 'position:fixed;left:12px;right:12px;top:12px;z-index:2147483600;' +
+      'background:#ff3040;color:#fff;padding:14px 16px;border-radius:14px;' +
+      'font:600 15px/1.35 -apple-system,system-ui,sans-serif;box-shadow:0 6px 24px rgba(0,0,0,.25);';
+    t.addEventListener('click', () => t.remove());
+    document.body.appendChild(t);
+  }
+
   function toast(msg) {
     const t = document.createElement('div');
     t.textContent = msg;
-    t.style.cssText = 'position:fixed;left:50%;bottom:84px;transform:translateX(-50%);' +
+    t.style.cssText = 'position:fixed;left:50%;bottom:110px;transform:translateX(-50%);' +
       'z-index:2147483600;background:#222;color:#fff;padding:10px 14px;border-radius:10px;' +
       'font:14px -apple-system,system-ui,sans-serif;max-width:80vw;text-align:center;';
     document.body.appendChild(t);
@@ -1488,20 +1539,33 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
     const items = BAR_ITEMS.map((it) =>
       '<a part="item" data-k="' + it.key + '" href="#" aria-label="' + it.label + '">' +
       '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="' + it.d + '" fill="none" ' +
-      'stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
+      'stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>' +
       '</svg></a>').join('');
 
+    /*
+     * Styled after the app's floating tab bar (iOS, 2026): a rounded translucent pill that
+     * floats above the home indicator, dark outline icons, and a soft grey capsule behind the
+     * current tab. Light and dark variants follow the system appearance, like the app.
+     */
     barRoot.innerHTML =
       '<style>' +
       ':host{all:initial;}' +
-      '.bar{position:fixed;left:0;right:0;bottom:0;z-index:2147483000;' +
-      'display:flex;justify-content:space-evenly;align-items:center;' +
-      'background:#000;border-top:1px solid #262626;' +
-      'padding:8px 0 calc(8px + env(safe-area-inset-bottom));}' +
-      'a{display:flex;align-items:center;justify-content:center;' +
-      'width:56px;height:44px;color:#fff;text-decoration:none;-webkit-tap-highlight-color:transparent;}' +
-      'a:active{opacity:.5;}' +
-      'svg{width:24px;height:24px;}' +
+      '.bar{position:fixed;left:16px;right:16px;bottom:calc(10px + env(safe-area-inset-bottom));' +
+      'z-index:2147483000;height:64px;box-sizing:border-box;padding:0 6px;' +
+      'display:flex;justify-content:space-between;align-items:center;' +
+      'background:rgba(250,250,250,.82);-webkit-backdrop-filter:blur(22px) saturate(180%);' +
+      'backdrop-filter:blur(22px) saturate(180%);border:1px solid rgba(0,0,0,.10);' +
+      'border-radius:32px;box-shadow:0 8px 28px rgba(0,0,0,.12);}' +
+      'a{flex:1;display:flex;align-items:center;justify-content:center;height:52px;' +
+      'border-radius:26px;color:#0c0c0c;text-decoration:none;' +
+      '-webkit-tap-highlight-color:transparent;transition:background .15s;}' +
+      'a.on{background:rgba(0,0,0,.08);}' +
+      'a:active{background:rgba(0,0,0,.12);}' +
+      'svg{width:28px;height:28px;}' +
+      'a.on svg path{stroke-width:2.4;}' +
+      '@media (prefers-color-scheme: dark){' +
+      '.bar{background:rgba(28,28,30,.82);border-color:rgba(255,255,255,.12);box-shadow:0 8px 28px rgba(0,0,0,.5);}' +
+      'a{color:#f5f5f5;}a.on{background:rgba(255,255,255,.14);}a:active{background:rgba(255,255,255,.2);}}' +
       '</style><nav class="bar">' + items + '</nav>';
 
     /*
@@ -1547,6 +1611,14 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
         ? (settings.username ? '/' + settings.username + '/' : '/accounts/edit/')
         : it.href;
       a.setAttribute('href', href);
+      // Highlight the current tab, like the app's capsule.
+      const p = normalize(location.pathname);
+      const on =
+        (it.key === 'chat' && p.startsWith('/direct/')) ||
+        (it.key === 'search' && p.startsWith('/explore/')) ||
+        (it.key === 'notifications' && p.startsWith('/notifications/')) ||
+        (it.key === 'profile' && (href === p || p.startsWith('/accounts/')));
+      a.classList.toggle('on', !!on);
     }
   }
 
@@ -1778,7 +1850,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
       <style>
         :host { all: initial; }
         .fab {
-          position: fixed; bottom: 78px; right: 14px;
+          position: fixed; bottom: calc(92px + env(safe-area-inset-bottom)); right: 14px;
           width: 44px; height: 44px; border-radius: 22px;
           background: #111; color: #fff; border: 1px solid #333;
           font: 600 15px/44px -apple-system, system-ui, sans-serif;
@@ -1919,6 +1991,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
 
   function onReady() {
     applyStyles();
+    setTimeout(checkSafariZoom, 1500);
     startObserver();
     buildPanel();
     onRouteChange();
