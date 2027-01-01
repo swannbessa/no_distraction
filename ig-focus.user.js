@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      3.5.2
+// @version      3.7.0
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v3.5.2 loaded — context:',
+  console.info('[IG Focus] v3.7.0 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -60,8 +60,10 @@
     hideNotes: true,           // the Notes tray (avatars + songs + short notes) atop the inbox
     allowExploreSearch: true,  // the search results page lives under /explore/search/
     username: '',              // learned from the native nav; used for the Profile button
-    rewriteReelToPost: false,
-    textScale: 100,            // % — enlarges text INSIDE a conversation only; the inbox stays as is  // UNVERIFIED: /p/<code>/ may render a reel without the infinite feed. Test before enabling.
+    rewriteReelToPost: false,  // UNVERIFIED: /p/<code>/ may render a reel without the infinite feed. Test before enabling.
+    // % — enlarges text INSIDE a conversation only; the inbox stays as is. New key (was
+    // textScale, default 100): phones had already saved 100, which would mask the new default.
+    chatTextScale: 300,
   };
 
   function loadSettings() {
@@ -418,7 +420,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '3.5.2';
+  const VERSION = '3.7.0';
   let dbgEl = null;
 
   /*
@@ -494,7 +496,7 @@
         '  compose: ' + (composeActive() ? 'ON' : 'off') +
         '  navTagged: ' + document.querySelectorAll('[data-igfocus-nav]').length + '\n' +
         'logged in: ' + (loggedIn() ? 'yes' : 'NO (router paused)') +
-        '  text: ' + (settings.textScale || 100) + '%' +
+        '  text: ' + (settings.chatTextScale || 100) + '%' +
         '  notes hidden: ' + notesHidden + '\n' +
         'reel: ' + (reelDiag || 'no scroller seen') +
         '  videos: ' + document.querySelectorAll('video').length;
@@ -945,7 +947,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
     if (settings.username) css += ownStoryCSS(settings.username);
     // iOS Safari inflates text via text-size-adjust without touching layout widths (unlike
     // zoom, which would break Instagram's fixed-position headers and our own bar).
-    const scale = Math.round(Number(settings.textScale) || 100);
+    const scale = Math.round(Number(settings.chatTextScale) || 100);
     if (scale !== 100 && scale >= 50 && scale <= 300) {
       // Scoped to an open conversation: the inbox list keeps Instagram's normal size.
       css += 'html[data-igfocus-thread="1"], html[data-igfocus-thread="1"] body ' +
@@ -954,16 +956,22 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
     }
     /*
      * The message box is a form control (textarea or contenteditable). Text-size-adjust does
-     * not reliably reach those, so give it an explicit size: always at least 18px, and scaled
-     * further with the chat text size. Anything under 16px also makes iOS zoom the whole page
-     * in whenever the box is focused, so this removes that jump too.
+     * not reliably reach those, so size it explicitly from the same setting (16px x scale),
+     * never below 18px — under 16px iOS also zooms the whole page whenever the box is focused.
+     * Styling: comfortable line height, Instagram-blue caret, and a height cap so a long
+     * message at 300% scrolls inside the box instead of pushing the conversation off screen.
      */
-    const boxPx = Math.max(18, Math.round(16 * (scale >= 50 && scale <= 300 ? scale : 100) / 100));
-    css += 'html[data-igfocus-thread="1"] textarea, ' +
-           'html[data-igfocus-thread="1"] [contenteditable="true"], ' +
-           'html[data-igfocus-thread="1"] [role="textbox"], ' +
-           'html[data-igfocus-thread="1"] [role="textbox"] * ' +
-           '{ font-size: ' + boxPx + 'px !important; line-height: 1.35 !important; }\n';
+    const safeScale = scale >= 50 && scale <= 300 ? scale : 100;
+    const boxPx = Math.max(18, Math.round(16 * safeScale / 100));
+    const T = 'html[data-igfocus-thread="1"] ';
+    const BOX = T + 'textarea, ' + T + '[contenteditable="true"], ' + T + '[role="textbox"]';
+    css += BOX + ' { font-size: ' + boxPx + 'px !important; line-height: 1.25 !important; ' +
+           'caret-color: #0095f6 !important; font-weight: 450 !important; ' +
+           'letter-spacing: -0.01em !important; max-height: 38vh !important; ' +
+           'overflow-y: auto !important; padding-top: 4px !important; padding-bottom: 4px !important; ' +
+           '-webkit-font-smoothing: antialiased; }\n' +
+           T + '[role="textbox"] * { font-size: inherit !important; line-height: inherit !important; }\n' +
+           T + 'textarea::placeholder { font-size: ' + boxPx + 'px !important; opacity: .55 !important; }\n';
 
     if (!styleEl) {
       styleEl = document.createElement('style');
@@ -1453,7 +1461,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
     if (el.querySelector('a[href^="/direct/t/"], input, textarea, [contenteditable="true"]')) return false;
     let r;
     try { r = el.getBoundingClientRect(); } catch (_) { return false; }
-    return r.height > 0 && r.height < vh * 0.34;
+    return r.height > 0 && r.height < vh * 0.34 && r.top < vh * 0.5;
   }
 
   function hideNotesTray() {
@@ -1477,10 +1485,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
     notesLastScan = now;
 
     const vh = window.innerHeight || 0;
-    const firstRow = document.querySelector('a[href^="/direct/t/"]');
-    if (!firstRow || !vh) return;
-    let rowTop;
-    try { rowTop = firstRow.getBoundingClientRect().top; } catch (_) { return; }
+    if (!vh) return;
 
     const mark = (el) => {
       el.dataset.igfNotes = '1';
@@ -1488,16 +1493,40 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
       notesHidden++;
     };
 
-    // 1. Structural: a horizontal scroller of avatars above the conversation list.
+    /*
+     * v3.5.0 anchored on the first conversation LINK and gave up when there was none — but on
+     * mobile web conversation rows are clickable divs, not <a>, so it never ran at all.
+     *
+     * What actually distinguishes the tray from everything else on the inbox is GEOMETRY:
+     * it is the only place where avatars sit SIDE BY SIDE. Conversation rows stack their
+     * avatars vertically. So: take avatar-sized images in the top half of the screen, climb
+     * from each to the SMALLEST ancestor holding two or more of them on the same line, and
+     * hide that. Smallest matters — one level higher would include the header.
+     */
+    const avatars = [];
     for (const img of document.querySelectorAll('img')) {
-      let ir;
-      try { ir = img.getBoundingClientRect(); } catch (_) { continue; }
-      if (ir.height === 0 || ir.bottom > rowTop) continue;
+      let r;
+      try { r = img.getBoundingClientRect(); } catch (_) { continue; }
+      if (r.width < 28 || r.width > 140 || r.height < 28) continue;
+      if (r.top < 0 || r.top > vh * 0.5) continue;
+      avatars.push({ img, r });
+    }
+
+    const sideBySide = (el) => {
+      const inside = avatars.filter((a) => el.contains(a.img));
+      for (let i = 0; i < inside.length; i++) {
+        for (let j = i + 1; j < inside.length; j++) {
+          const a = inside[i].r, b = inside[j].r;
+          if (Math.abs(a.top - b.top) < 16 && Math.abs(a.left - b.left) > a.width * 0.8) return true;
+        }
+      }
+      return false;
+    };
+
+    for (const { img } of avatars) {
       let el = img.parentElement;
-      for (let i = 0; i < 10 && el && el !== document.body; i++) {
-        let ox = '';
-        try { ox = getComputedStyle(el).overflowX; } catch (_) {}
-        if ((ox === 'auto' || ox === 'scroll') && el.querySelectorAll('img').length >= 2) {
+      for (let i = 0; i < 14 && el && el !== document.body; i++) {
+        if (sideBySide(el)) {
           if (notesSafeToHide(el, vh)) { mark(el); return; }
           break;
         }
@@ -1505,16 +1534,18 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
       }
     }
 
-    // 2. Text probe: the "Your note" caption under your own avatar. Climb to the widest
-    //    ancestor that is still safe — that is the whole row, not just your bubble.
+    // Backup: the "Your note" caption under your own avatar. Climb only until the ancestor
+    // holds a second image (a friend's avatar) — that is the row; higher is the header.
     for (const el of document.querySelectorAll('span, div')) {
       if (el.children.length || !NOTE_TEXT.test((el.textContent || '').trim())) continue;
-      let best = null, cur = el.parentElement;
-      for (let i = 0; i < 10 && cur && notesSafeToHide(cur, vh); i++) {
-        best = cur;
+      let cur = el.parentElement;
+      for (let i = 0; i < 14 && cur && cur !== document.body; i++) {
+        if (cur.querySelectorAll('img').length >= 2) {
+          if (notesSafeToHide(cur, vh)) { mark(cur); return; }
+          break;
+        }
         cur = cur.parentElement;
       }
-      if (best && best.querySelectorAll('img').length >= 1) { mark(best); return; }
     }
   }
 
@@ -1647,7 +1678,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
         <label>Allow search <input type="checkbox" data-k="allowExploreSearch"></label>
         <label>Reels open as posts <input type="checkbox" data-k="rewriteReelToPost"></label>
         <label>Landing route <input type="text" data-k="fallback"></label>
-        <label>Chat text size % <input type="text" inputmode="numeric" data-k="textScale"></label>
+        <label>Chat text size % <input type="text" inputmode="numeric" data-k="chatTextScale"></label>
         <div class="row">
           <a class="act" data-story-link>Story camera</a>
           <button class="act" data-go="/notifications/">Notifications</button>
