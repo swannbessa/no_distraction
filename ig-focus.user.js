@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      3.3.0
+// @version      3.4.0
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v3.3.0 loaded — context:',
+  console.info('[IG Focus] v3.4.0 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -59,7 +59,8 @@
     hideMoreMenu: false,       // keep it — settings/logout live behind it
     allowExploreSearch: true,  // the search results page lives under /explore/search/
     username: '',              // learned from the native nav; used for the Profile button
-    rewriteReelToPost: false,  // UNVERIFIED: /p/<code>/ may render a reel without the infinite feed. Test before enabling.
+    rewriteReelToPost: false,
+    textScale: 100,            // % — enlarges Instagram's text (messages included) on iPhone  // UNVERIFIED: /p/<code>/ may render a reel without the infinite feed. Test before enabling.
   };
 
   function loadSettings() {
@@ -98,6 +99,26 @@
     'hashtag', 'explore_locations', 'igtv_series', 'reels_audio', 'ads', 'imgur',
   ]);
 
+  const AUTH_HEADS = new Set([
+    'accounts', 'challenge', 'auth_platform', 'two_factor', 'oauth', 'session', 'consent',
+  ]);
+
+  /*
+   * LOGGED OUT => DO NOTHING. Every blocked route redirects to the inbox, and a logged-out
+   * inbox redirects to the login page, so any route Instagram's login flow touches that is
+   * not on the allowlist turns into a loop you cannot leave. Logged out there is no feed to
+   * protect anyway. ds_user_id is Instagram's JS-readable login cookie (sessionid itself is
+   * HttpOnly). A password field on screen also counts: never reload a page mid-typing.
+   */
+  function loggedIn() {
+    try { return /(?:^|;\s*)ds_user_id=\d/.test(document.cookie || ''); } catch (_) { return true; }
+  }
+
+  function authInProgress() {
+    if (!loggedIn()) return true;
+    try { return !!document.querySelector('input[type="password"]'); } catch (_) { return false; }
+  }
+
   const USERNAME_RE = /^[A-Za-z0-9._]{1,30}$/;
   const SHORTCODE_RE = /^[A-Za-z0-9_-]{5,32}$/;
 
@@ -124,8 +145,11 @@
     // Messages — always allowed. This is the whole point of the tool.
     if (head === 'direct') return { verdict: 'allow', why: 'direct messages' };
 
-    // Login/logout/2FA must keep working or you can get locked out.
-    if (head === 'accounts') return { verdict: 'allow', why: 'account settings' };
+    // Login/logout/2FA must keep working or you can get locked out. Instagram's login is
+    // spread over several prefixes — security checks live under /challenge/ and email/SMS
+    // code entry under /auth_platform/ — and denying any of them bounced the user to the
+    // inbox, which bounced them to /accounts/login/ again: an endless login loop.
+    if (AUTH_HEADS.has(head)) return { verdict: 'allow', why: 'login / account' };
 
     // Notifications — reachable on request. Distraction-y, so the nav entry is toggleable,
     // but the ROUTE is always allowed so the toggle can never strand you.
@@ -302,6 +326,11 @@
     const c = classify(path);
     const prev = grant.lastPath;
 
+    if (authInProgress()) {   // logged out or signing in: never redirect (see loggedIn())
+      markRoute(path, c);
+      return;
+    }
+
     if (c.verdict === 'allow') {
       grant.lastPath = path;
       persistGrant();
@@ -388,7 +417,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '3.3.0';
+  const VERSION = '3.4.0';
   let dbgEl = null;
 
   /*
@@ -463,6 +492,8 @@
         'create: ' + (findCreateControl() ? 'found' : 'NOT FOUND') +
         '  compose: ' + (composeActive() ? 'ON' : 'off') +
         '  navTagged: ' + document.querySelectorAll('[data-igfocus-nav]').length + '\n' +
+        'logged in: ' + (loggedIn() ? 'yes' : 'NO (router paused)') +
+        '  text: ' + (settings.textScale || 100) + '%\n' +
         'reel: ' + (reelDiag || 'no scroller seen') +
         '  videos: ' + document.querySelectorAll('video').length;
     } catch (e) {
@@ -506,6 +537,7 @@
     let dest;
     try { dest = new URL(a.href, location.origin); } catch (_) { return; }
     if (dest.origin !== location.origin) return;
+    if (authInProgress()) return;
 
     const c = classify(normalize(dest.pathname));
     const blocked =
@@ -901,6 +933,13 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
     if (settings.hideNotifications) css += CSS_NOTIFICATIONS;
     if (settings.hideMoreMenu) css += CSS_MORE;
     if (settings.username) css += ownStoryCSS(settings.username);
+    // iOS Safari inflates text via text-size-adjust without touching layout widths (unlike
+    // zoom, which would break Instagram's fixed-position headers and our own bar).
+    const scale = Math.round(Number(settings.textScale) || 100);
+    if (scale !== 100 && scale >= 50 && scale <= 300) {
+      css += 'html, body { -webkit-text-size-adjust: ' + scale + '% !important; ' +
+             'text-size-adjust: ' + scale + '% !important; }\n';
+    }
 
     if (!styleEl) {
       styleEl = document.createElement('style');
@@ -988,6 +1027,14 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
           try { rect = el.getBoundingClientRect(); } catch (_) { rect = null; }
           const vh = window.innerHeight || 0;
           const atBottom = !rect || vh === 0 || rect.bottom > vh * 0.65;
+          /*
+           * A tab bar is SHORT and holds no text field. Walking up 8 levels from a seed can
+           * reach a page-sized wrapper that also spans the bottom edge; tagging that one hid
+           * the whole page body — on /explore/ it took the search field with it.
+           */
+          const barSized = !rect || vh === 0 || rect.height < Math.max(120, vh * 0.2);
+          const hasField = !!el.querySelector('input, textarea, [contenteditable="true"]');
+          if (hasField || !barSized) break;   // climbing further only gets bigger
           if (atBottom) {
             el.setAttribute('data-igfocus-nav', '1');
             return;
@@ -1489,6 +1536,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
         <label>Allow search <input type="checkbox" data-k="allowExploreSearch"></label>
         <label>Reels open as posts <input type="checkbox" data-k="rewriteReelToPost"></label>
         <label>Landing route <input type="text" data-k="fallback"></label>
+        <label>Text size % <input type="text" inputmode="numeric" data-k="textScale"></label>
         <div class="row">
           <a class="act" data-story-link>Story camera</a>
           <button class="act" data-go="/notifications/">Notifications</button>
