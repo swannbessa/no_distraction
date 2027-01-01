@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Focus
 // @namespace    swann.igfocus
-// @version      3.7.0
+// @version      3.9.0
 // @description  Reduce Instagram to messages + account checking. No feed, no explore, no reels tab. Reels only from DMs, stories only from a profile you opened.
 // @author       swann
 // @match        https://*.instagram.com/*
@@ -43,7 +43,7 @@
 
   // Loud on purpose: if this line is absent from the console, the script is not running at
   // all and nothing below matters. That distinction was expensive to establish once already.
-  console.info('[IG Focus] v3.7.0 loaded — context:',
+  console.info('[IG Focus] v3.9.0 loaded — context:',
     typeof unsafeWindow === 'undefined' ? 'content (isolated)' : 'page');
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -64,6 +64,8 @@
     // % — enlarges text INSIDE a conversation only; the inbox stays as is. New key (was
     // textScale, default 100): phones had already saved 100, which would mask the new default.
     chatTextScale: 300,
+    inboxTextScale: 100,       // % — extra text-only boost on the inbox (the zoom below already enlarges)
+    pageZoom: 180,             // % — scales every page (inbox, search, profiles, notifications…) like the app: ~7 rows on screen
   };
 
   function loadSettings() {
@@ -334,6 +336,22 @@
       return;
     }
 
+    /*
+     * SEARCH. Bare /explore/ is the "For You" discovery feed: with its grid stripped it is an
+     * endless spinner and no search field. /explore/search/ is Instagram's search-only page
+     * (real route: logged out it 302s to login like the inbox). Send every /explore/ there.
+     * Loop guard: if Instagram bounces us back to /explore/ right away, stop and stay.
+     */
+    if (c.verdict === 'allow' && path === '/explore/') {
+      let last = 0;
+      try { last = Number(sessionStorage.getItem('igfocus:searchHop') || 0); } catch (_) {}
+      if (Date.now() - last > 5000) {
+        try { sessionStorage.setItem('igfocus:searchHop', String(Date.now())); } catch (_) {}
+        redirect('/explore/search/', 'explore feed → search page');
+        return;
+      }
+    }
+
     if (c.verdict === 'allow') {
       grant.lastPath = path;
       persistGrant();
@@ -420,7 +438,7 @@
    * Inspector, which is a lot of setup just to answer "which version am I even running".
    * This puts the answer in the settings panel.
    */
-  const VERSION = '3.7.0';
+  const VERSION = '3.9.0';
   let dbgEl = null;
 
   /*
@@ -497,7 +515,9 @@
         '  navTagged: ' + document.querySelectorAll('[data-igfocus-nav]').length + '\n' +
         'logged in: ' + (loggedIn() ? 'yes' : 'NO (router paused)') +
         '  text: ' + (settings.chatTextScale || 100) + '%' +
-        '  notes hidden: ' + notesHidden + '\n' +
+        '  notes hidden: ' + notesHidden +
+        '  page zoom: ' + (settings.pageZoom || 100) + '%' +
+        (document.documentElement.hasAttribute('data-igfocus-zoom') ? ' (on)' : ' (off here)') + '\n' +
         'reel: ' + (reelDiag || 'no scroller seen') +
         '  videos: ' + document.querySelectorAll('video').length;
     } catch (e) {
@@ -526,6 +546,18 @@
         document.documentElement.setAttribute('data-igfocus-thread', '1');
       } else {
         document.documentElement.removeAttribute('data-igfocus-thread');
+      }
+      const inThread = seg[0] === 'direct' && seg[1] === 't';
+      const fullScreen = kind === 'reel' || kind === 'story' || kind === 'composer' || kind === 'compose';
+      if (!inThread && !fullScreen) {
+        document.documentElement.setAttribute('data-igfocus-zoom', '1');
+      } else {
+        document.documentElement.removeAttribute('data-igfocus-zoom');
+      }
+      if (INBOX_ROOT_RE.test(path)) {
+        document.documentElement.setAttribute('data-igfocus-inbox', '1');
+      } else {
+        document.documentElement.removeAttribute('data-igfocus-inbox');
       }
     } catch (_) {}
   }
@@ -962,6 +994,29 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
      * message at 300% scrolls inside the box instead of pushing the conversation off screen.
      */
     const safeScale = scale >= 50 && scale <= 300 ? scale : 100;
+
+    /*
+     * PAGE SCALE. The app shows ~7 large conversations; mobile web shows ~13 small ones. So
+     * zoom ALL of Instagram's page — header, search field, icons, rows — exactly
+     * as if the phone were smaller. CSS zoom (unlike transform) re-flows: everything still
+     * fills the screen width and long names truncate. Applied to Instagram's top-level
+     * containers only, so our toolbar and settings panel keep their size. Which pages get it
+     * is decided in markRoute() (data-igfocus-zoom): not inside a conversation (it has its own
+     * text size), and not on reels/stories/the composer, whose full-screen layouts zoom breaks.
+     */
+    const iz = Math.round(Number(settings.pageZoom) || 100);
+    if (iz !== 100 && iz >= 50 && iz <= 300) {
+      css += 'html[data-igfocus-zoom="1"] body > *:not(#igfocus-bar):not(#igfocus-root):not(script):not(style) ' +
+             '{ zoom: ' + (iz / 100) + ' !important; }\n';
+    }
+
+    // Optional extra text-only boost on the inbox, on top of the zoom.
+    const inboxScale = Math.round(Number(settings.inboxTextScale) || 100);
+    if (inboxScale !== 100 && inboxScale >= 50 && inboxScale <= 300) {
+      css += 'html[data-igfocus-inbox="1"], html[data-igfocus-inbox="1"] body ' +
+             '{ -webkit-text-size-adjust: ' + inboxScale + '% !important; ' +
+             'text-size-adjust: ' + inboxScale + '% !important; }\n';
+    }
     const boxPx = Math.max(18, Math.round(16 * safeScale / 100));
     const T = 'html[data-igfocus-thread="1"] ';
     const BOX = T + 'textarea, ' + T + '[contenteditable="true"], ' + T + '[role="textbox"]';
@@ -1279,7 +1334,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
   const BAR_ITEMS = [
     { key: 'chat', href: '/direct/inbox/', label: 'Messages',
       d: 'M21 11.5a8.4 8.4 0 0 1-9 8.4 9.6 9.6 0 0 1-2.6-.4L4 21l1.6-4.2A8.2 8.2 0 0 1 3 11.5a8.4 8.4 0 0 1 9-8.4 8.4 8.4 0 0 1 9 8.4Z' },
-    { key: 'search', href: '/explore/', label: 'Search',
+    { key: 'search', href: '/explore/search/', label: 'Search',
       d: 'M10.5 3a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15Zm10 18-5.2-5.2' },
     { key: 'notifications', href: '/notifications/', label: 'Notifications',
       d: 'M12 21s-7.5-4.35-7.5-9.75A4.25 4.25 0 0 1 12 8.4a4.25 4.25 0 0 1 7.5 2.85C19.5 16.65 12 21 12 21Z' },
@@ -1295,7 +1350,60 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
    * one single-segment profile link, and that is you. Persist it, and fall back to
    * /accounts/edit/ (which is allowed, and shows your username) until we have seen it.
    */
+  /*
+   * The native nav is absent on every Messages page, so captureUsername() below almost never
+   * ran and the Profile button fell back to /accounts/edit/ ("Edit profile"). Ask Instagram
+   * directly instead — the same endpoint its own web client calls for the logged-in account.
+   * Keyed on ds_user_id so switching accounts re-learns the name. One request per session at
+   * most; on any failure the old fallbacks still apply.
+   */
+  let usernameFetchTried = false;
+
+  function currentUserId() {
+    const m = /(?:^|;\s*)ds_user_id=(\d+)/.exec(document.cookie || '');
+    return m ? m[1] : '';
+  }
+
+  function fetchUsername() {
+    const uid = currentUserId();
+    if (!uid) return;
+    if (settings.username && settings.usernameFor === uid) return;
+    if (usernameFetchTried) return;
+    usernameFetchTried = true;
+    fetch('/api/v1/accounts/current_user/?edit=true', {
+      credentials: 'include',
+      headers: { 'X-IG-App-ID': '936619743392459', 'X-Requested-With': 'XMLHttpRequest' },
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => {
+        const u = j && j.user && j.user.username;
+        if (u && USERNAME_RE.test(u)) {
+          settings.username = u;
+          settings.usernameFor = uid;
+          saveSettings(settings);
+          applyStyles();
+          syncBarHrefs();
+          updateDebug();
+        }
+      })
+      .catch(() => {});
+  }
+
   function captureUsername() {
+    fetchUsername();
+    // Fallback: on the Edit profile page the username field holds it.
+    if (!settings.username && /^\/accounts\/edit\//.test(normalize(location.pathname))) {
+      const f = document.querySelector('input[name="username"]');
+      const v = f && (f.value || '').trim();
+      if (v && USERNAME_RE.test(v)) {
+        settings.username = v;
+        settings.usernameFor = currentUserId();
+        saveSettings(settings);
+        applyStyles();
+        syncBarHrefs();
+        return;
+      }
+    }
     if (settings.username) return;
     const nav = document.querySelector('[data-igfocus-nav="1"]');
     if (!nav) return;
@@ -1303,6 +1411,7 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
       const segs = (a.getAttribute('href') || '').split('/').filter(Boolean);
       if (segs.length === 1 && USERNAME_RE.test(segs[0]) && !RESERVED.has(segs[0].toLowerCase())) {
         settings.username = segs[0];
+        settings.usernameFor = currentUserId();
         saveSettings(settings);
         applyStyles();   // the own-story rule needs the username; rebuild now that we have it
         return;
@@ -1464,6 +1573,19 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
     return r.height > 0 && r.height < vh * 0.34 && r.top < vh * 0.5;
   }
 
+  // Does `p` show anything outside `except`? Text, media, icons and controls count.
+  function hasOtherContent(p, except) {
+    for (const child of p.children) {
+      if (child === except) continue;
+      if ((child.textContent || '').trim()) return true;
+      if (child.matches('img, svg, video, canvas, input, textarea, button, a') ||
+          child.querySelector('img, svg, video, canvas, input, textarea, button, a, [role="button"]')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function hideNotesTray() {
     notesHidden = document.querySelectorAll('[data-igf-notes]').length;
     const onInbox = INBOX_ROOT_RE.test(normalize(location.pathname));
@@ -1471,6 +1593,11 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
       document.querySelectorAll('[data-igf-notes]').forEach((el) => {
         delete el.dataset.igfNotes;
         el.style.removeProperty('display');
+      });
+      document.querySelectorAll('[data-igf-notes-relaxed]').forEach((el) => {
+        delete el.dataset.igfNotesRelaxed;
+        el.style.removeProperty('height');
+        el.style.removeProperty('min-height');
       });
       notesHidden = 0;
       return;
@@ -1488,9 +1615,34 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
     if (!vh) return;
 
     const mark = (el) => {
-      el.dataset.igfNotes = '1';
-      el.style.setProperty('display', 'none', 'important');
+      /*
+       * Hiding the row alone left a blank band: the row sits inside wrappers that have no
+       * content of their own but keep their height (padding, a fixed height, a min-height).
+       * So climb while the parent holds NOTHING else visible — no text, image, icon or
+       * control outside the row — and hide that wrapper instead. Then relax any fixed height
+       * on the next few short ancestors so the conversation list can move up.
+       */
+      let target = el;
+      for (let i = 0; i < 8; i++) {
+        const p = target.parentElement;
+        if (!p || p === document.body || !notesSafeToHide(p, vh)) break;
+        if (hasOtherContent(p, target)) break;
+        target = p;
+      }
+      target.dataset.igfNotes = '1';
+      target.style.setProperty('display', 'none', 'important');
       notesHidden++;
+
+      let a = target.parentElement;
+      for (let i = 0; i < 4 && a && a !== document.body; i++) {
+        let r;
+        try { r = a.getBoundingClientRect(); } catch (_) { break; }
+        if (r.height > vh * 0.45) break;          // reached the page body — leave it alone
+        a.dataset.igfNotesRelaxed = '1';
+        a.style.setProperty('height', 'auto', 'important');
+        a.style.setProperty('min-height', '0', 'important');
+        a = a.parentElement;
+      }
     };
 
     /*
@@ -1678,6 +1830,8 @@ svg[aria-label="More"], svg[aria-label="Plus"] { display: none !important; }
         <label>Allow search <input type="checkbox" data-k="allowExploreSearch"></label>
         <label>Reels open as posts <input type="checkbox" data-k="rewriteReelToPost"></label>
         <label>Landing route <input type="text" data-k="fallback"></label>
+        <label>Page scale % <input type="text" inputmode="numeric" data-k="pageZoom"></label>
+        <label>Inbox text size % <input type="text" inputmode="numeric" data-k="inboxTextScale"></label>
         <label>Chat text size % <input type="text" inputmode="numeric" data-k="chatTextScale"></label>
         <div class="row">
           <a class="act" data-story-link>Story camera</a>
