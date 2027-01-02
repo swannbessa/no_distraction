@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube: Search Only
 // @namespace    swann.youtube-search-only
-// @version      1.5.3
+// @version      1.6.0
 // @description  Removes YouTube Shorts, recommendations, comments and ads. Videos are reachable only through YouTube's own search.
 // @author       swann
 // @match        *://*.youtube.com/*

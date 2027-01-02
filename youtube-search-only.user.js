@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube: Search Only
 // @namespace    swann.youtube-search-only
-// @version      1.5.3
+// @version      1.6.0
 // @description  Removes YouTube Shorts, recommendations, comments and ads. Videos are reachable only through YouTube's own search.
 // @author       swann
 // @match        *://*.youtube.com/*
@@ -249,9 +249,13 @@
     // Item-level, second layer. The lockup rule is scoped to #related on
     // purpose: yt-lockup-view-model is generic and an unscoped rule hits search.
     '#related yt-lockup-view-model',
-    'ytd-compact-video-renderer',
-    'ytm-compact-video-renderer',
-    'ytd-compact-movie-renderer',
+    // Compact video items are scoped to the WATCH page. On mobile the very same
+    // ytm-compact-video-renderer is what CHANNEL pages list their videos with, so
+    // the old unscoped rule left every channel opened from search empty.
+    'ytd-watch-flexy ytd-compact-video-renderer',
+    'ytm-single-column-watch-next-results-renderer ytm-compact-video-renderer',
+    'ytm-watch ytm-compact-video-renderer',
+    'ytd-watch-flexy ytd-compact-movie-renderer',
     // Mixes / radio: algorithmic infinite playlists.
     'ytd-compact-radio-renderer',
     'ytm-compact-radio-renderer',
@@ -734,7 +738,7 @@
     return removed;
   }
 
-  const VERSION = '1.5.3';
+  const VERSION = '1.6.0';
   let dbgEl = null;
 
   function ensureDebugPanel() {
@@ -834,11 +838,6 @@
     const panel = document.createElement('div');
     panel.className = 'yso-panel';
 
-    const h = document.createElement('h1');
-    h.textContent = 'Search only';
-    const p = document.createElement('p');
-    p.textContent = 'The home feed is off. Search for what you actually came for.';
-
     const form = document.createElement('form');
     form.setAttribute('role', 'search');
     const input = document.createElement('input');
@@ -856,7 +855,7 @@
       if (q) location.href = '/results?search_query=' + encodeURIComponent(q);
     });
 
-    panel.append(h, p, form);
+    panel.append(form);   // just the box and the button — no title, no blurb
     mount.prepend(panel);
   }
 
